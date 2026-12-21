@@ -550,7 +550,7 @@ struct NovelReader: View {
             return paras.isEmpty ? [[]] : [paras]
         }
         let key = "\(chapter.id)|\(paras.count)|"
-            + "\(paras.reduce(0) { $0 + $1.count })|\(displayTitle)|"
+            + "\(paras.joined().hashValue)|\(displayTitle)|"
             + "\(Int(pageSize.width))x\(Int(pageSize.height))|"
             + "\(rs.fontSize)|\(rs.charSpacing)|\(effectiveLineSpacing)|"
             + "\(rs.paragraphSpacing)|\(rs.indentChars)|\(rs.alignIndex)|"
