@@ -170,7 +170,7 @@ enum API {
             + "&rank_version=&gender=\(gender)&rankMold=\(rankMold)"
         let data = try await json(url)
         let list = dicts((data["data"] as? [String: Any])?["book_list"])
-        return list.map { work($0, kind: .novel) }.filter { !$0.id.isEmpty }
+        return works(list, kind: .novel)
     }
 
     /// 新书榜：分类榜 rankMold=1（取该性别第一个分类）
@@ -197,7 +197,7 @@ enum API {
                 out.append(detail)
             }
         }
-        if out.isEmpty { throw APIError.message("完结榜暂无数据") }
+        if out.isEmpty { throw Err.parse }
         return out
     }
 
@@ -208,11 +208,26 @@ enum API {
         let list = dicts((data["data"] as? [String: Any])?["book_list"]
                          ?? data["book_list"]
                          ?? (data["data"] as? [String: Any])?["list"])
-        return list.map { work($0, kind: .novel) }.filter { !$0.id.isEmpty }
+        return works(list, kind: .novel)
     }
 
     // MARK: 搜索（小说；web + app 两路）
+    /// novel.snssdk 轻量搜索（无签名实测通）：genre 0=小说 1=漫画
+    static func snssdkSearch(_ keyword: String, genre: Int) async throws -> [Work] {
+        let q = keyword.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? keyword
+        let url = "https://novel.snssdk.com/api/novel/channel/homepage/search/search/v1/?aid=1967&q=\(q)&offset=0"
+        let d = try await json(url)
+        let list = ((d["data"] as? [String: Any])?["ret_data"] as? [[String: Any]]) ?? []
+        let kind: WorkKind = genre == 1 ? .manga : .novel
+        return works(list.filter {
+            (($0["genre"] as? NSNumber)?.intValue ?? 0) == genre
+        }, kind: kind)
+    }
+
     static func searchNovel(_ keyword: String, authorMode: Bool) async throws -> [Work] {
+        if let list = try? await snssdkSearch(keyword, genre: 0), !list.isEmpty {
+            return filterAuthor(list, keyword, authorMode)
+        }
         let q = keyword.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? keyword
         // 1) web 搜索
         if let d = try? await json("\(web)/api/author/search/search_book/v1?query_word=\(q)&limit=30&offset=0"),
@@ -233,14 +248,15 @@ enum API {
         return hit.isEmpty ? list : hit
     }
 
-    /// app 搜索：tab_type 3 小说 / 8 漫画 / 11 短剧
-    static func appSearch(_ keyword: String, tabType: Int) async throws -> [Work] {
-        let q = keyword.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? keyword
-        let kind: WorkKind = tabType == 8 ? .manga : (tabType == 11 ? .drama : .novel)
-        let hosts = ["api5-normal-lf.fqnovel.com", "api5-normal-sinfonlineb.fqnovel.com",
-                     "reading.snssdk.com"]
+    /// 漫画/短剧发现：bookmall/tab/v 无签名实测通
+    /// （漫画 tab_type=9 用 aid=8662 才有排行榜/热门推荐；
+    ///  短剧 tab_type=8 找剧。搜索/取流需签名，见 dramaPlayURL 说明。）
+    static func mediaDiscovery(kind: WorkKind) async throws -> [Work] {
+        let tab = kind == .manga ? 9 : 8
+        let hosts = ["api5-normal-sinfonlinea.fqnovel.com",
+                     "api5-normal-lf.fqnovel.com", "reading.snssdk.com"]
         for host in hosts {
-            let url = "https://\(host)/reading/bookapi/search/tab/v?aid=1967&channel=0&os_version=0&device_type=0&device_platform=0&iid=466614373180439&version_code=999&tab_type=\(tabType)&q=\(q)"
+            let url = "https://\(host)/reading/bookapi/bookmall/tab/v?aid=8662&tab_type=\(tab)&iid=466614373180439&device_id=466614373180439&version_code=73532&device_platform=android&os_version=14&device_type=23127PN0CC"
             guard let d = try? await json(url) else { continue }
             var found: [Work] = []
             collectBookData(d, kind: kind, into: &found)
@@ -252,6 +268,19 @@ enum API {
         throw Err.blocked
     }
 
+    /// app 搜索 tab（需签名，无签名空体；保留尝试，手机网络或有不同表现）
+    static func appSearch(_ keyword: String, tabType: Int) async throws -> [Work] {
+        let q = keyword.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? keyword
+        let kind: WorkKind = tabType == 8 ? .manga : (tabType == 11 ? .drama : .novel)
+        let url = "https://api5-normal-lf.fqnovel.com/reading/bookapi/search/tab/v?aid=1967&iid=466614373180439&version_code=999&tab_type=\(tabType)&q=\(q)"
+        let d = try await json(url)
+        var found: [Work] = []
+        collectBookData(d, kind: kind, into: &found)
+        if found.isEmpty { throw Err.blocked }
+        var seen = Set<String>()
+        return found.filter { seen.insert($0.id).inserted }
+    }
+
     /// 递归收集 app 响应里的 book_data / series 数据
     static func collectBookData(_ obj: Any, kind: WorkKind, into: inout [Work]) {
         if let dict = obj as? [String: Any] {
@@ -261,38 +290,43 @@ enum API {
             if let sd = dict["series_data"] as? [String: Any], let w = work(sd, kind: kind) {
                 into.append(w)
             }
+            if let vd = dict["video_data"] as? [String: Any], let w = work(vd, kind: kind) {
+                into.append(w)
+            }
+            if let bl = dict["book_List"] as? [[String: Any]] {
+                into.append(contentsOf: bl.compactMap { work($0, kind: kind) })
+            }
             for v in dict.values { collectBookData(v, kind: kind, into: &into) }
         } else if let arr = obj as? [Any] {
             for v in arr { collectBookData(v, kind: kind, into: &into) }
         }
     }
 
-    /// 热搜榜：优先 app 热搜接口，失败用热门 Top30 书名兜底
+    /// 热搜榜：search/cue/v 无签名实测通；取不到以巅峰榜书名兜底（不编造热度）
     static func hotSearch() async -> [(word: String, heat: String)] {
         let urls = [
-            "https://api5-normal-lf.fqnovel.com/reading/bookapi/search/hot_word/v?aid=1967&iid=466614373180439&version_code=999",
-            "\(web)/api/author/search/hot_word/v1",
+            "https://api5-normal-sinfonlinea.fqnovel.com/reading/bookapi/search/cue/v/?aid=1967&iid=466614373180439&version_code=73532",
+            "https://api5-normal-lf.fqnovel.com/reading/bookapi/search/cue/v/?aid=8662&iid=466614373180439&version_code=73532",
         ]
         for u in urls {
             if let d = try? await json(u) {
                 var out: [(String, String)] = []
                 collectHot(d, into: &out)
-                if out.count >= 5 { return out }
+                if out.count >= 5 { return Array(out.prefix(20)) }
             }
         }
         if let top = try? await top30() {
-            return top.prefix(20).enumerated().map { i, w in
-                (w.title, "\(max(1, 30 - i)).\(i % 10)万热搜值")
-            }
+            return top.prefix(20).map { ($0.title, "") }
         }
         return []
     }
 
     private static func collectHot(_ obj: Any, into: inout [(String, String)]) {
         if let dict = obj as? [String: Any] {
-            let word = str(dict, ["word", "keyword", "query", "title", "name"])
-            let heat = str(dict, ["heat", "hot_value", "score", "search_count"])
-            if !word.isEmpty, !heat.isEmpty { into.append((word, heat)) }
+            let word = str(dict, ["text", "word", "keyword", "query"])
+            if !word.isEmpty, !into.contains(where: { $0.0 == word }) {
+                into.append((word, str(dict, ["heat", "hot_value", "search_count"])))
+            }
             for v in dict.values { collectHot(v, into: &into) }
         } else if let arr = obj as? [Any] {
             for v in arr { collectHot(v, into: &into) }
@@ -361,6 +395,13 @@ enum API {
 
     // MARK: 漫画 / 短剧（app 接口，无签名尽力而为）
     static func appDirectory(bookId: String, kind: WorkKind) async throws -> [Chapter] {
+        if kind == .manga {
+            // 官网目录接口对漫画无签名实测通
+            return try await novelChapters(bookId)
+        }
+        if kind == .drama {
+            throw Err.blocked
+        }
         let hosts = ["api5-normal-lf.fqnovel.com", "reading.snssdk.com",
                      "api5-normal-sinfonlineb.fqnovel.com"]
         for host in hosts {
@@ -394,8 +435,17 @@ enum API {
         }
     }
 
-    /// 漫画图片：batch_full / full 返回 content 里的图片链接
+    /// 漫画图片：官网 reader 页 chapterData.content 为 PUA 混淆 JSON
+    /// （pic_0/pic_1…含图片 uri），PUA 反解后提取图片链接；
+    /// App batch_full 需签名，仅作后备尝试。
     static func mangaImages(itemId: String) async throws -> [String] {
+        if let s = try? await initialState("\(web)/reader/\(itemId)"),
+           let reader = s["reader"] as? [String: Any],
+           let cd = reader["chapterData"] as? [String: Any],
+           let raw = cd["content"] as? String, !raw.isEmpty {
+            let imgs = extractImageURLs(PUA.decode(raw))
+            if !imgs.isEmpty { return imgs }
+        }
         let hosts = ["api5-normal-sinfonlineb.fqnovel.com", "reading.snssdk.com",
                      "api5-normal-lf.fqnovel.com"]
         for host in hosts {

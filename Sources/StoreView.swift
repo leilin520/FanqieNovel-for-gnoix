@@ -278,10 +278,9 @@ struct MediaStoreView: View {
     private func load() async {
         loading = true; error = nil
         do {
-            works = try await API.appSearch(mode == "分类" ? "都市" : "热门",
-                                            tabType: kind == .manga ? 8 : 11)
+            works = try await API.mediaDiscovery(kind: kind)
         } catch {
-            self.error = "接口被风控拦截或需签名：\(error.localizedDescription)"
+            self.error = error.localizedDescription
             works = []
         }
         loading = false
@@ -292,7 +291,11 @@ struct MediaStoreView: View {
         guard !kw.isEmpty else { return }
         loading = true; error = nil
         do {
-            works = try await API.appSearch(kw, tabType: kind == .manga ? 8 : 11)
+            if kind == .manga {
+                works = try await API.snssdkSearch(kw, genre: 1)
+            } else {
+                works = try await API.appSearch(kw, tabType: 11)
+            }
             mode = "搜索"
         } catch {
             self.error = error.localizedDescription

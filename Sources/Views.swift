@@ -516,6 +516,11 @@ struct DetailView: View {
                     work = detail
                 }
                 chapters = try await API.novelChapters(work.id)
+            } else if work.kind == .drama {
+                chapters = []
+                error = "短剧剧集与取流接口需要 App 签名，无签名拿不到（发现列表可正常浏览）。后续版本考虑接入签名核心。"
+                loading = false
+                return
             } else {
                 chapters = try await API.appDirectory(bookId: work.id, kind: work.kind)
             }
