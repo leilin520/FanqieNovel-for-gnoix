@@ -1,0 +1,93 @@
+# 在 GitHub Actions 的免费 macOS 云主机上编译番茄小说插件
+# 触发方式：手动（Actions 页面点 Run workflow）。macos-15 + Xcode 16。
+
+name: Build fanqie plugin
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - name: Checkout this repo
+        uses: actions/checkout@v4
+
+      - name: Select newest Xcode 16
+        run: |
+          XCODE_APP=$(ls -d /Applications/Xcode_16.[0-9]*.app 2>/dev/null | tail -n 1)
+          if [ -z "$XCODE_APP" ]; then
+            XCODE_APP=$(ls -d /Applications/Xcode_16.app 2>/dev/null | head -n 1)
+          fi
+          if [ -n "$XCODE_APP" ]; then
+            echo "Selecting $XCODE_APP"
+            sudo xcode-select -s "$XCODE_APP"
+          else
+            echo "No Xcode 16 found, keeping the runner default"
+          fi
+          xcodebuild -version
+
+      - name: Clone Gnoix (PluginKit sources)
+        run: git clone --depth 1 https://github.com/oilycn/Gnoix.git Gnoix
+
+      - name: Install xcodegen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Build framework (generic iOS device, unsigned)
+        run: |
+          xcodebuild -project Fanqie.xcodeproj \
+            -scheme Fanqie \
+            -sdk iphoneos \
+            -configuration Release \
+            -derivedDataPath DerivedData \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO \
+            build
+
+      - name: Verify framework
+        run: |
+          FW=DerivedData/Build/Products/Release-iphoneos/Fanqie.framework
+          test -f "$FW/Fanqie" || { echo "framework binary missing"; exit 1; }
+          test -f "$FW/Info.plist" || { echo "framework Info.plist missing"; exit 1; }
+          lipo -info "$FW/Fanqie"
+          otool -L "$FW/Fanqie"
+
+      - name: Package .gnoixplugin
+        run: |
+          rm -rf fanqie.gnoixplugin
+          mkdir fanqie.gnoixplugin
+          cp -R DerivedData/Build/Products/Release-iphoneos/Fanqie.framework fanqie.gnoixplugin/
+          cp manifest.json fanqie.gnoixplugin/
+          ls -R fanqie.gnoixplugin
+          ditto -c -k --keepParent fanqie.gnoixplugin fanqie.gnoixplugin.zip
+          ls -lh fanqie.gnoixplugin.zip
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: fanqie.gnoixplugin
+          path: fanqie.gnoixplugin.zip
+
+      - name: Publish GitHub Release
+        env:
+GH_TOKEN: <redacted>
+        run: |
+          VERSION=$(python3 -c "import json;print(json.load(open('manifest.json'))['version'])")
+          TAG="v$VERSION"
+          NOTES="番茄小说 $VERSION（Gnoix 插件）
+
+          - fanqie.gnoixplugin.zip：在 Gnoix 插件管理里导入 zip，导入后重启 Gnoix。
+
+          界面形态参考 POf-L/Fanqie-novel-Downloader（无许可证、源码未公开），全部重写，二创非官方版。"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" fanqie.gnoixplugin.zip --clobber
+          else
+            gh release create "$TAG" fanqie.gnoixplugin.zip --title "番茄小说 $TAG" --notes "$NOTES"
+          fi
+          gh release view "$TAG" --json url -q .url
