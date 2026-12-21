@@ -578,7 +578,6 @@ struct NovelReader: View {
             reprocess()
         } catch {
             self.error = error.localizedDescription
-            onBlocked()
         }
         loading = false
     }
