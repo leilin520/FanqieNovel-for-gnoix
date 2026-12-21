@@ -76,7 +76,7 @@ jobs:
 
       - name: Publish GitHub Release
         env:
-GH_TOKEN: <redacted>
+          GH_TOKEN: <redacted>
         run: |
           VERSION=$(python3 -c "import json;print(json.load(open('manifest.json'))['version'])")
           TAG="v$VERSION"
