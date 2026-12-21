@@ -41,6 +41,10 @@ targets:
       - path: Sources
     dependencies:
       - target: GnoixPluginKit
+    preBuildScripts:
+      - name: Ensure lvguo-core
+        script: bash "$SRCROOT/Vendor/ensure-core.sh"
+        basedOnDependencyAnalysis: false
     settings:
       PRODUCT_NAME: Fanqie
       PRODUCT_BUNDLE_IDENTIFIER: com.gnoix.Fanqie
@@ -51,4 +55,5 @@ targets:
       SWIFT_INCLUDE_PATHS: $(SRCROOT)/Vendor/lvguo/include
       HEADER_SEARCH_PATHS: $(SRCROOT)/Vendor/lvguo/include
       LIBRARY_SEARCH_PATHS: $(SRCROOT)/Vendor/lvguo/ios
+      ENABLE_USER_SCRIPT_SANDBOXING: "NO"
       OTHER_LDFLAGS: $(inherited) -lz -llvguo_core -liconv -lresolv -framework Security -framework SystemConfiguration -framework CoreFoundation
