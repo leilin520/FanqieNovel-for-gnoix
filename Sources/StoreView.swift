@@ -167,6 +167,93 @@ enum CategoryTags {
     ]
 }
 
+/// 分类按钮（网格图标）：放在一级/二级分类行末尾，
+/// 点开底部面板三列分类（参考己阅发现页红圈样式）。
+struct CategoryGridButton: View {
+    let action: () -> Void
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: "square.grid.3x3")
+                .font(.system(size: 17, weight: .medium))
+                .frame(width: 36, height: 34)
+                .background(Color.secondary.opacity(0.12), in: Circle())
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("分类")
+    }
+}
+
+/// 底部三列分类面板：从屏幕中下方弹出（medium/large），
+/// 按一级分组标题 + 三列标签网格，点标签即选并关闭。
+struct CategorySheet: View {
+    let title: String
+    let groups: [TagGroup]
+    let selected: String
+    let onPick: (Int, String) -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    ForEach(Array(groups.enumerated()), id: \.offset) { gi, g in
+                        VStack(alignment: .leading, spacing: 10) {
+                            if groups.count > 1 || !g.name.isEmpty {
+                                Text(g.name)
+                                    .font(.headline)
+                            }
+                            LazyVGrid(columns: Array(
+                                repeating: GridItem(.flexible(), spacing: 10),
+                                count: 3), spacing: 10) {
+                                ForEach(g.tags, id: \.self) { tag in
+                                    Button {
+                                        onPick(gi, tag)
+                                        dismiss()
+                                    } label: {
+                                        Text(tag)
+                                            .font(.system(
+                                                size: 14,
+                                                weight: selected == tag
+                                                    ? .semibold : .regular))
+                                            .foregroundColor(
+                                                selected == tag
+                                                    ? .orange : .primary)
+                                            .lineLimit(1)
+                                            .minimumScaleFactor(0.75)
+                                            .frame(maxWidth: .infinity)
+                                            .padding(.vertical, 11)
+                                            .background(
+                                                selected == tag
+                                                    ? Color.orange.opacity(0.14)
+                                                    : Color.secondary
+                                                        .opacity(0.12),
+                                                in: RoundedRectangle(
+                                                    cornerRadius: 8))
+                                            .contentShape(RoundedRectangle(
+                                                cornerRadius: 8))
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+                    }
+                }
+                .padding(16)
+            }
+            .navigationTitle(title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭") { dismiss() }
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
+    }
+}
+
 /// 书城（lei 规格）：
 /// 第一行：小说/短剧/漫画做成一个按钮，点一下循环切换
 /// （显示当前，如「小说 ⇄」，放原小说按钮位置）；其后胶囊气泡：
@@ -182,6 +269,7 @@ struct StoreView: View {
     @State private var novelSection = 0  // 0 排行榜 1 分类发现 2 猜你喜欢
     @State private var dramaSection = 0  // 0 筛选 1 排行榜 2 新剧
     @State private var mangaSection = 2  // 同上
+    @State private var showSectionSheet = false
 
     private var section: Binding<Int> {
         Binding(
@@ -271,6 +359,9 @@ struct StoreView: View {
                     .foregroundColor(section.wrappedValue == i
                                      ? .accentColor : .primary)
                 }
+                // 一级分类行末尾分类按钮（取消图册切换按钮，
+                // 图册/列表在导航栏）：底部三列面板选一级分类
+                CategoryGridButton { showSectionSheet = true }
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 8)
@@ -291,6 +382,16 @@ struct StoreView: View {
                     .id(kind.rawValue)
             }
         }
+        .sheet(isPresented: $showSectionSheet) {
+            CategorySheet(
+                title: "\(kind.title)分类",
+                groups: [TagGroup(name: "", tags: sectionTitles)],
+                selected: sectionTitles[section.wrappedValue]) { _, tag in
+                if let i = sectionTitles.firstIndex(of: tag) {
+                    section.wrappedValue = i
+                }
+            }
+        }
     }
 }
 
@@ -308,6 +409,7 @@ struct NovelStoreView: View {
     @State private var works: [Work] = []
     @State private var loading = false
     @State private var error: String?
+    @State private var showCategorySheet = false
 
     /// 默认选中第一个一级的第一个标签，进分类发现自动加载它
     private var effectiveTag: String {
@@ -331,6 +433,8 @@ struct NovelStoreView: View {
                             .foregroundColor(tab == i ? .white : .primary)
                     }
                     Spacer()
+                    // 二级行末尾分类按钮：底部三列面板选分类标签
+                    CategoryGridButton { showCategorySheet = true }
                 }
                 .padding(.horizontal, 16)
 
@@ -371,6 +475,16 @@ struct NovelStoreView: View {
         .task { if works.isEmpty { await load() } }
         .onChange(of: section) { _ in Task { await load() } }
         .onChange(of: refreshToken) { _ in Task { await load() } }
+        .sheet(isPresented: $showCategorySheet) {
+            CategorySheet(title: "小说分类",
+                          groups: CategoryTags.novel,
+                          selected: effectiveTag) { gi, tag in
+                tagGroup = gi
+                selectedTag = tag
+                section = 1
+                Task { await load() }
+            }
+        }
     }
 
     /// 点标签出对应内容：先按标签名匹配分类榜（男/女频都试，
@@ -469,6 +583,7 @@ struct MediaStoreView: View {
     @State private var works: [Work] = []
     @State private var loading = false
     @State private var error: String?
+    @State private var showCategorySheet = false
 
     private var groups: [TagGroup] {
         kind == .drama ? CategoryTags.drama : CategoryTags.manga
@@ -535,6 +650,8 @@ struct MediaStoreView: View {
                         .background(Color.secondary.opacity(0.12), in: Capsule())
                     Button("搜索") { Task { await search() } }
                         .buttonStyle(.borderedProminent)
+                    // 二级行末尾分类按钮：底部三列面板选分类标签
+                    CategoryGridButton { showCategorySheet = true }
                 }
                 .padding(.horizontal, 16)
 
@@ -591,6 +708,16 @@ struct MediaStoreView: View {
             }
         }
         .onChange(of: refreshToken) { _ in Task { await reload() } }
+        .sheet(isPresented: $showCategorySheet) {
+            CategorySheet(title: kind == .drama ? "短剧分类" : "漫画分类",
+                          groups: groups,
+                          selected: effectiveTag) { gi, tag in
+                searching = false
+                keyword = ""
+                section = kind == .drama ? 0 : 1
+                pickTag(tag, groupIndex: gi)
+            }
+        }
     }
 
     /// 短剧类型行：全部/漫剧/真人剧/AI剧（id 与文案来自核心
@@ -621,7 +748,8 @@ struct MediaStoreView: View {
         }
     }
 
-    private func pickTag(_ tag: String) {
+    private func pickTag(_ tag: String, groupIndex: Int? = nil) {
+        if let groupIndex { tagGroup = groupIndex }
         selectedTag = tag
         selectedTagGroup = groups[tagGroup].name
         dramaTypeMode = false

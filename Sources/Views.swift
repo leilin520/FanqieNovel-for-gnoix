@@ -421,6 +421,150 @@ struct DetailView: View {
     private var isLocal: Bool { work.id.hasPrefix("local:") }
 
     var body: some View {
+        Group {
+            if work.kind == .drama {
+                dramaBody
+            } else {
+                normalBody
+            }
+        }
+        .toolbar(.visible, for: .navigationBar)
+        .navigationTitle(work.title)
+        .navigationBarTitleDisplayMode(.inline)
+        .fullScreenCover(item: $reading) { ch in
+            ReaderView(work: work, chapters: chapters, start: ch)
+        }
+        .task { await load() }
+    }
+
+    private func startReading() {
+        if let p = store.progress(for: work),
+           let ch = chapters.first(where: { $0.id == p.chapterId }) {
+            reading = ch
+        } else {
+            reading = chapters.first
+        }
+    }
+
+    private func toggleShelf() {
+        if store.isOnShelf(work) {
+            store.removeFromShelf([work.kind.rawValue + ":" + work.id])
+        } else {
+            store.addToShelf(work)
+        }
+    }
+
+    /// 短剧详情毛玻璃样式（lei 参考截图）：封面模糊铺底 +
+    /// 深色罩，标题/元信息白色，开始播放大白按钮 + 加入书架
+    /// 半透明按钮（不要爱心），下方简介 + 选集网格。
+    private var dramaBody: some View {
+        ZStack {
+            CoverView(url: work.cover)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .blur(radius: 36)
+                .scaleEffect(1.25)
+                .overlay(Color.black.opacity(0.45))
+                .overlay(Color.white.opacity(0.08))
+                .ignoresSafeArea()
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    CoverView(url: work.cover)
+                        .frame(width: 128, height: 171)
+                        .cornerRadius(10)
+                        .shadow(color: .black.opacity(0.35),
+                                radius: 10, y: 4)
+                        .frame(maxWidth: .infinity)
+                        .padding(.top, 12)
+                    Text(work.title)
+                        .font(.title2.weight(.bold))
+                        .foregroundColor(.white)
+                        .frame(maxWidth: .infinity, alignment: .center)
+                        .multilineTextAlignment(.center)
+                    Text([work.category,
+                          work.score.isEmpty ? "" : "\(work.score) 分",
+                          chapters.isEmpty ? "" : "共 \(chapters.count) 集",
+                          work.author]
+                        .filter { !$0.isEmpty }.joined(separator: " · "))
+                        .font(.caption)
+                        .foregroundColor(.white.opacity(0.75))
+                        .frame(maxWidth: .infinity, alignment: .center)
+                    Button { startReading() } label: {
+                        Label("开始播放", systemImage: "play.fill")
+                            .font(.headline)
+                            .foregroundColor(.black)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 13)
+                            .background(Color.white, in: Capsule())
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(chapters.isEmpty)
+                    .opacity(chapters.isEmpty ? 0.5 : 1)
+                    Button { toggleShelf() } label: {
+                        Label(store.isOnShelf(work) ? "已在书架" : "加入书架",
+                              systemImage: store.isOnShelf(work)
+                                  ? "checkmark" : "plus")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundColor(.white)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 11)
+                            .background(.ultraThinMaterial, in: Capsule())
+                            .overlay(Capsule().stroke(
+                                Color.white.opacity(0.35), lineWidth: 0.5))
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    if !work.intro.isEmpty {
+                        Text(work.intro)
+                            .font(.body)
+                            .foregroundColor(.white.opacity(0.92))
+                    }
+                    Text("选集").font(.headline).foregroundColor(.white)
+                    if loading {
+                        ProgressView().tint(.white)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 30)
+                    } else if let error {
+                        VStack(spacing: 12) {
+                            Text(error)
+                                .foregroundColor(.white.opacity(0.85))
+                                .multilineTextAlignment(.center)
+                            Button("重试") { Task { await load() } }
+                                .buttonStyle(.borderedProminent)
+                        }
+                        .frame(maxWidth: .infinity).padding(.vertical, 30)
+                    } else {
+                        LazyVGrid(columns: Array(
+                            repeating: GridItem(.flexible(), spacing: 10),
+                            count: 4), spacing: 10) {
+                            ForEach(chapters) { ch in
+                                Button { reading = ch } label: {
+                                    Text(ch.title)
+                                        .font(.subheadline)
+                                        .foregroundColor(.white)
+                                        .lineLimit(1)
+                                        .minimumScaleFactor(0.7)
+                                        .frame(maxWidth: .infinity)
+                                        .padding(.vertical, 10)
+                                        .background(.ultraThinMaterial,
+                                                    in: RoundedRectangle(
+                                                        cornerRadius: 8))
+                                        .contentShape(RoundedRectangle(
+                                            cornerRadius: 8))
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                }
+                .padding(16)
+                .padding(.bottom, 24)
+            }
+        }
+        .toolbarColorScheme(.dark, for: .navigationBar)
+    }
+
+    private var normalBody: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 HStack(alignment: .top, spacing: 14) {
@@ -447,27 +591,14 @@ struct DetailView: View {
                     Spacer()
                 }
                 HStack(spacing: 12) {
-                    Button {
-                        if let p = store.progress(for: work),
-                           let ch = chapters.first(where: { $0.id == p.chapterId }) {
-                            reading = ch
-                        } else {
-                            reading = chapters.first
-                        }
-                    } label: {
+                    Button { startReading() } label: {
                         Label(work.kind == .drama ? "开始播放" : "开始阅读",
                               systemImage: work.kind == .drama ? "play.fill" : "book.fill")
                             .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.borderedProminent)
                     .disabled(chapters.isEmpty)
-                    Button {
-                        if store.isOnShelf(work) {
-                            store.removeFromShelf([work.kind.rawValue + ":" + work.id])
-                        } else {
-                            store.addToShelf(work)
-                        }
-                    } label: {
+                    Button { toggleShelf() } label: {
                         Label(store.isOnShelf(work) ? "已在书架" : "加入书架",
                               systemImage: store.isOnShelf(work) ? "checkmark" : "plus")
                             .frame(maxWidth: .infinity)
@@ -507,13 +638,6 @@ struct DetailView: View {
             }
             .padding(16)
         }
-        .toolbar(.visible, for: .navigationBar)
-        .navigationTitle(work.title)
-        .navigationBarTitleDisplayMode(.inline)
-        .fullScreenCover(item: $reading) { ch in
-            ReaderView(work: work, chapters: chapters, start: ch)
-        }
-        .task { await load() }
     }
 
     private func load() async {

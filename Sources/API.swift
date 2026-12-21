@@ -184,16 +184,26 @@ enum API {
     /// 2=男频推荐（6 本纯男频）、3=女频推荐（6 本女频）。
     /// 书城男/女频传 2/3 是对的。
     static func rankRecommend(type: Int) async throws -> [Work] {
-        let d = try await json("\(web)/api/rank/recommend/list?type=\(type)&limit=50&offset=0")
-        let data = d["data"] as? [String: Any] ?? [:]
-        let list = works(data["list"] as? [[String: Any]] ?? [], kind: .novel)
-        if list.isEmpty { throw Err.emptyResult }
-        return list
+        var out: [Work] = []
+        var seen = Set<String>()
+        for offset in [0, 50] {
+            guard let d = try? await json(
+                "\(web)/api/rank/recommend/list?type=\(type)&limit=50&offset=\(offset)")
+            else { break }
+            let data = d["data"] as? [String: Any] ?? [:]
+            let fresh = works(data["list"] as? [[String: Any]] ?? [],
+                              kind: .novel)
+                .filter { seen.insert($0.id).inserted }
+            if fresh.isEmpty { break }
+            out.append(contentsOf: fresh)
+        }
+        if out.isEmpty { throw Err.emptyResult }
+        return out
     }
 
     /// 热门 Top30（猜你喜欢/热搜兜底数据）
     static func top30() async throws -> [Work] {
-        let d = try await json("\(web)/api/author/misc/top_book_list/v1/?limit=30&offset=0")
+        let d = try await json("\(web)/api/author/misc/top_book_list/v1/?limit=100&offset=0")
         let list = works(d["book_list"] as? [[String: Any]] ?? [], kind: .novel)
         if list.isEmpty { throw Err.emptyResult }
         return list
@@ -266,17 +276,25 @@ enum API {
     /// 经典：出版书单（明文）。实测字段 data.publication_list，
     /// 书名 book_name、封面 thumb_url（work() 已覆盖）；旧键只作兜底。
     static func publicationBooks() async throws -> [Work] {
-        let data = try await json(
-            web + "/api/node/publication/list?page_count=50&page_index=0")
-        let inner = data["data"] as? [String: Any]
-        let list = works(dicts(inner?["publication_list"]
-                               ?? data["publication_list"]
-                               ?? inner?["book_list"]
-                               ?? data["book_list"]
-                               ?? inner?["list"]),
-                         kind: .novel)
-        if list.isEmpty { throw Err.emptyResult }
-        return list
+        var out: [Work] = []
+        var seen = Set<String>()
+        for page in 0...2 {
+            guard let data = try? await json(
+                web + "/api/node/publication/list?page_count=50&page_index=\(page)")
+            else { break }
+            let inner = data["data"] as? [String: Any]
+            let fresh = works(dicts(inner?["publication_list"]
+                                    ?? data["publication_list"]
+                                    ?? inner?["book_list"]
+                                    ?? data["book_list"]
+                                    ?? inner?["list"]),
+                              kind: .novel)
+                .filter { seen.insert($0.id).inserted }
+            if fresh.isEmpty { break }
+            out.append(contentsOf: fresh)
+        }
+        if out.isEmpty { throw Err.emptyResult }
+        return out
     }
 
     // MARK: 搜索（签名核心优先，轻量/web 回退）
@@ -284,30 +302,50 @@ enum API {
     /// tab_type=1 是小说 tab，book_data 为数组，genre 0=小说 1=漫画，
     /// 按 genre 过滤后小说/漫画共用；tab_type=11 是短剧综合，
     /// 行内含 book_id/series 数据，递归收集。
-    static func signedSearch(_ keyword: String, genre: Int) async throws -> [Work] {
+    /// 签名搜索分页：offset 0/20/40/60/80 多页合并去重
+    /// （只拉第一页 count=20 会漏掉大半结果，lei 实测搜不全）。
+    /// 某页无新增且不是第一页就停，避免接口忽略 offset 时空转。
+    static func signedSearch(_ keyword: String, genre: Int,
+                             pages: Int = 5) async throws -> [Work] {
         let kind: WorkKind = genre == 1 ? .manga : .novel
-        let data = try await FanqieCore.shared.fanqieRequest(
-            path: "/reading/bookapi/search/tab/v1/",
-            query: ["version_code": "73532", "version_name": "7.3.5.32",
-                    "query": keyword, "count": "20", "tab_type": "1",
-                    "offset": "0", "search_source": "0",
-                    "user_is_login": "0"])
         var found: [Work] = []
-        collectBookData(data, kind: kind, genre: genre, into: &found)
         var seen = Set<String>()
-        let list = found.filter { seen.insert($0.id).inserted }
-        return list.sorted { a, b in
+        for page in 0..<max(1, pages) {
+            let data: [String: Any]
+            do {
+                data = try await FanqieCore.shared.fanqieRequest(
+                    path: "/reading/bookapi/search/tab/v1/",
+                    query: ["version_code": "73532",
+                            "version_name": "7.3.5.32",
+                            "query": keyword, "count": "20",
+                            "tab_type": "1",
+                            "offset": String(page * 20),
+                            "search_source": "0",
+                            "user_is_login": "0"])
+            } catch {
+                if page == 0 { throw error }
+                break
+            }
+            var pageFound: [Work] = []
+            collectBookData(data, kind: kind, genre: genre,
+                            into: &pageFound)
+            let fresh = pageFound.filter { seen.insert($0.id).inserted }
+            if fresh.isEmpty, page > 0 { break }
+            found.append(contentsOf: fresh)
+            if found.count >= 120 { break }
+        }
+        return found.sorted { a, b in
             rank(a.title, keyword) < rank(b.title, keyword)
         }
     }
 
     /// novel.snssdk 轻量搜索（回退路）：genre 0=小说 1=漫画（4=听书版，过滤）。
-    /// 分页拉 4 页（offset 0/10/20/30）合并去重，精确书名排前，
+    /// 分页拉多页（offset 0…90）合并去重，精确书名排前，
     /// 避免只看第一页漏掉目标书。
     static func snssdkSearch(_ keyword: String, genre: Int) async throws -> [Work] {
         var all: [[String: Any]] = []
         var anyOK = false
-        for offset in [0, 10, 20, 30] {
+        for offset in stride(from: 0, through: 90, by: 10) {
             let url = "https://novel.snssdk.com/api/novel/channel/homepage/search/search/v1/?aid=1967&q=\(enc(keyword))&offset=\(offset)"
             guard let d = try? await json(url) else { continue }
             anyOK = true
@@ -354,10 +392,21 @@ enum API {
             return filterAuthor(list, keyword, authorMode)
         }
         // 3) web 搜索（成功含 0 结果即返回，不把「没搜到」报成风控）
-        if let d = try? await json("\(web)/api/author/search/search_book/v1?query_word=\(enc(keyword))&limit=30&offset=0"),
-           let data = d["data"] as? [String: Any],
-           let list = data["search_book_data_list"] as? [[String: Any]] {
-            return filterAuthor(works(list, kind: .novel), keyword, authorMode)
+        var webAll: [[String: Any]] = []
+        var webOK = false
+        for offset in [0, 30, 60] {
+            guard let d = try? await json(
+                "\(web)/api/author/search/search_book/v1?query_word=\(enc(keyword))&limit=30&offset=\(offset)"),
+                  let data = d["data"] as? [String: Any],
+                  let list = data["search_book_data_list"]
+                      as? [[String: Any]] else { break }
+            webOK = true
+            if list.isEmpty { break }
+            webAll.append(contentsOf: list)
+        }
+        if webOK {
+            return filterAuthor(works(webAll, kind: .novel),
+                                keyword, authorMode)
         }
         if let list = try? await snssdkSearch(keyword, genre: 0) {
             return filterAuthor(list, keyword, authorMode)
@@ -413,20 +462,20 @@ enum API {
         }
         if kind == .manga {
             // 已按 tab_type=9 选漫画 tab，不再按 genre 过滤防误杀
-            if let list = try? await bookmallWorks(tabType: 9, kind: .manga,
-                                                   genre: nil),
-               !list.isEmpty {
-                return list
-            }
             var out: [Work] = []
             var seen = Set<String>()
-            for kw in ["漫画", "玄幻", "都市", "恋爱"] {
-                if let list = try? await snssdkSearch(kw, genre: 1) {
+            if let list = try? await bookmallWorks(tabType: 9, kind: .manga,
+                                                   genre: nil) {
+                for w in list where seen.insert(w.id).inserted { out.append(w) }
+            }
+            // bookmall 一屏太少，热门词搜索聚合补量合并
+            for kw in ["漫画", "玄幻", "都市", "恋爱", "重生", "系统"] {
+                if out.count >= 60 { break }
+                if let list = try? await signedSearch(kw, genre: 1, pages: 2) {
                     for w in list where seen.insert(w.id).inserted { out.append(w) }
                 }
-                if out.count >= 30 { break }
             }
-            if !out.isEmpty { return Array(out.prefix(40)) }
+            if !out.isEmpty { return Array(out.prefix(80)) }
             throw Err.mediaBlocked
         }
         throw Err.emptyResult
@@ -437,13 +486,13 @@ enum API {
     static func mangaRank() async throws -> [Work] {
         var out: [Work] = []
         var seen = Set<String>()
-        for kw in ["热门漫画", "漫画", "玄幻漫画", "都市漫画"] {
-            if let list = try? await signedSearch(kw, genre: 1) {
+        for kw in ["热门漫画", "漫画", "玄幻漫画", "都市漫画", "恋爱漫画"] {
+            if let list = try? await signedSearch(kw, genre: 1, pages: 3) {
                 for w in list where seen.insert(w.id).inserted { out.append(w) }
             }
-            if out.count >= 40 { break }
+            if out.count >= 80 { break }
         }
-        if !out.isEmpty { return Array(out.prefix(50)) }
+        if !out.isEmpty { return Array(out.prefix(100)) }
         return try await mediaDiscovery(kind: .manga)
     }
 
@@ -464,41 +513,85 @@ enum API {
     /// tab_type=11 递归收集，再不行才报错（不拿小说冒充）。
     /// 核心成功但 0 结果返回空数组，界面显示「没有搜到」。
     static func searchDrama(_ keyword: String) async throws -> [Work] {
-        if let value = try? await FanqieCore.shared.call(
-            "search", ["q": keyword, "page": 1]),
-           let root = value as? [String: Any],
-           let items = root["items"] as? [[String: Any]] {
-            let list = dramaWorks(items)
-            if !list.isEmpty { return list }
-            if items.isEmpty { return [] }
+        var out: [Work] = []
+        var seen = Set<String>()
+        var coreOK = false
+        // 核心 search 多页合并（只拉 page 1 时搜「萌」只有 5 条，
+        // 官方很多）；某页无新增即停，防接口忽略 page 空转
+        for page in 1...8 {
+            guard let value = try? await FanqieCore.shared.call(
+                "search", ["q": keyword, "page": page]),
+                  let root = value as? [String: Any],
+                  let items = root["items"] as? [[String: Any]] else {
+                break
+            }
+            coreOK = true
+            if items.isEmpty { break }
+            let fresh = dramaWorks(items).filter {
+                seen.insert($0.id).inserted
+            }
+            if fresh.isEmpty { break }
+            out.append(contentsOf: fresh)
+            if out.count >= 120 { break }
         }
-        if let data = try? await FanqieCore.shared.fanqieRequest(
-            path: "/reading/bookapi/search/tab/v1/",
-            query: ["version_code": "73532", "version_name": "7.3.5.32",
-                    "query": keyword, "count": "20", "tab_type": "11",
-                    "offset": "0", "search_source": "0",
-                    "user_is_login": "0"]) {
+        // 签名 search/tab tab_type=11 分页补量合并（按 id+标题去重）
+        var titles = Set(out.map(\.title))
+        for offset in [0, 20, 40, 60] {
+            guard let data = try? await FanqieCore.shared.fanqieRequest(
+                path: "/reading/bookapi/search/tab/v1/",
+                query: ["version_code": "73532",
+                        "version_name": "7.3.5.32",
+                        "query": keyword, "count": "20",
+                        "tab_type": "11",
+                        "offset": String(offset),
+                        "search_source": "0",
+                        "user_is_login": "0"]) else { break }
             var found: [Work] = []
             collectBookData(data, kind: .drama, into: &found)
-            var seen = Set<String>()
-            let list = found.filter { seen.insert($0.id).inserted }
-            if !list.isEmpty { return list }
+            let fresh = found.filter {
+                seen.insert($0.id).inserted
+                    && titles.insert($0.title).inserted
+            }
+            if fresh.isEmpty, offset > 0 { break }
+            out.append(contentsOf: fresh)
+            if out.count >= 150 { break }
         }
+        if !out.isEmpty {
+            return out.sorted { a, b in
+                rank(a.title, keyword) < rank(b.title, keyword)
+            }
+        }
+        if coreOK { return [] }
         throw Err.needSignature
     }
 
     /// 短剧排行榜：核心 rank {board,offset}
     static func dramaRank(board: String = "ranklist_hot_sc",
                           offset: Int = 0) async throws -> [Work] {
-        let value = try await FanqieCore.shared.call(
-            "rank", ["board": board, "offset": offset])
-        guard let root = value as? [String: Any],
-              let items = root["items"] as? [[String: Any]] else {
-            throw Err.parse
+        var out: [Work] = []
+        var seen = Set<String>()
+        for off in [offset, offset + 20, offset + 40, offset + 60] {
+            let value: Any
+            do {
+                value = try await FanqieCore.shared.call(
+                    "rank", ["board": board, "offset": off])
+            } catch {
+                if out.isEmpty { throw error }
+                break
+            }
+            guard let root = value as? [String: Any],
+                  let items = root["items"] as? [[String: Any]] else {
+                if out.isEmpty { throw Err.parse }
+                break
+            }
+            let fresh = dramaWorks(items).filter {
+                seen.insert($0.id).inserted
+            }
+            if fresh.isEmpty { break }
+            out.append(contentsOf: fresh)
         }
-        let list = dramaWorks(items)
-        if list.isEmpty { throw Err.emptyResult }
-        return list
+        if out.isEmpty { throw Err.emptyResult }
+        return out
     }
 
     /// 短剧热门推荐：核心 home 的 forYou.items，取不到回退排行榜
@@ -569,16 +662,32 @@ enum API {
     /// selected 为组名→选项 id；无筛选时即推荐榜数据。
     static func dramaFilterList(type: String,
                                 selected: [String: String]) async throws -> [Work] {
-        let value = try await FanqieCore.shared.call(
-            "category.list",
-            ["type": type, "board": "", "offset": 0, "selected": selected])
-        guard let root = value as? [String: Any],
-              let items = root["items"] as? [[String: Any]] else {
-            throw Err.parse
+        var out: [Work] = []
+        var seen = Set<String>()
+        for off in [0, 20, 40, 60] {
+            let value: Any
+            do {
+                value = try await FanqieCore.shared.call(
+                    "category.list",
+                    ["type": type, "board": "", "offset": off,
+                     "selected": selected])
+            } catch {
+                if out.isEmpty { throw error }
+                break
+            }
+            guard let root = value as? [String: Any],
+                  let items = root["items"] as? [[String: Any]] else {
+                if out.isEmpty { throw Err.parse }
+                break
+            }
+            let fresh = dramaWorks(items).filter {
+                seen.insert($0.id).inserted
+            }
+            if fresh.isEmpty { break }
+            out.append(contentsOf: fresh)
         }
-        let list = dramaWorks(items)
-        if list.isEmpty { throw Err.emptyResult }
-        return list
+        if out.isEmpty { throw Err.emptyResult }
+        return out
     }
 
     /// 短剧新剧：核心 rank 新剧榜 ranklist_new_rank_sc（实测有数据）
@@ -835,42 +944,88 @@ enum API {
         return out
     }
 
-    /// 漫画图片：先走签名核心 fanqie.content，xhtml 是
-    /// {picInfos:[{picUrl}]} JSON，解析图片链接；
-    /// 失败回退官网 reader 页（PUA 混淆 JSON 提取图片链接）。
-    /// bookId 即 work.id。
-    static func mangaImages(itemId: String, bookId: String) async throws -> [String] {
+    /// 漫画一页：图片 URL（可多个候选）+ AES-GCM 解密密钥。
+    /// 实测/公开资料：picInfos 的 picUrl 下载下来是 AES-GCM
+    /// 加密字节 [IV 12][密文][tag 16]，密钥在 JSON 的
+    /// encrypt_key（顶层或每图），直接喂 AsyncImage 必然
+    /// 「图片加载失败」——Reader 里下载后解密再显示。
+    struct MangaPage: Hashable {
+        var urls: [String]
+        var key: String
+        var id: String { urls.first ?? "" }
+    }
+
+    static func mangaImages(itemId: String, bookId: String)
+        async throws -> [MangaPage] {
         if !bookId.isEmpty,
            let xhtml = try? await FanqieCore.shared.fanqieContent(
                itemId: itemId, bookId: bookId),
            !xhtml.isEmpty {
-            let imgs = parsePicInfos(xhtml)
-            if !imgs.isEmpty { return imgs }
+            let pages = parsePicInfos(xhtml)
+            if !pages.isEmpty { return pages }
             let extracted = extractImageURLs(xhtml)
-            if !extracted.isEmpty { return extracted }
+            if !extracted.isEmpty {
+                return extracted.map { MangaPage(urls: [$0], key: "") }
+            }
         }
         if let s = try? await initialState("\(web)/reader/\(itemId)"),
            let reader = s["reader"] as? [String: Any],
            let cd = reader["chapterData"] as? [String: Any],
            let raw = cd["content"] as? String, !raw.isEmpty {
-            let imgs = extractImageURLs(PUA.decode(raw))
-            if !imgs.isEmpty { return imgs }
+            let decoded = PUA.decode(raw)
+            let pages = parsePicInfos(decoded)
+            if !pages.isEmpty { return pages }
+            let imgs = extractImageURLs(decoded)
+            if !imgs.isEmpty {
+                return imgs.map { MangaPage(urls: [$0], key: "") }
+            }
         }
         throw Err.mangaBlocked
     }
 
-    static func parsePicInfos(_ xhtml: String) -> [String] {
+    /// 递归找 picInfos（顶层/嵌套都容忍），encrypt_key 取
+    /// 每图优先、顶层兜底；无 picUrl 时用 md5 拼 byteimg
+    /// 两种已知路径作候选（novel-images / novel-pic）。
+    static func parsePicInfos(_ xhtml: String) -> [MangaPage] {
         guard let data = xhtml.data(using: .utf8),
               let obj = try? JSONSerialization.jsonObject(with: data)
-                as? [String: Any],
-              let infos = obj["picInfos"] as? [[String: Any]] else {
-            return []
+        else { return [] }
+        var out: [MangaPage] = []
+        var seen = Set<String>()
+        func keyOf(_ d: [String: Any]) -> String {
+            str(d, ["encrypt_key", "encryptKey", "key", "aes_key"])
         }
-        var out: [String] = []
-        for info in infos {
-            let u = normalizeCover(str(info, ["picUrl", "pic_url", "url"]))
-            if !u.isEmpty, !out.contains(u) { out.append(u) }
+        func walk(_ node: Any, inheritedKey: String) {
+            if let dict = node as? [String: Any] {
+                let dictKey = keyOf(dict)
+                let key = dictKey.isEmpty ? inheritedKey : dictKey
+                if let infos = dict["picInfos"] as? [[String: Any]] {
+                    for info in infos {
+                        let infoKey = keyOf(info)
+                        let k = infoKey.isEmpty ? key : infoKey
+                        var urls: [String] = []
+                        let u = normalizeCover(str(
+                            info, ["picUrl", "pic_url", "url",
+                                   "image_url", "img_url"]))
+                        if !u.isEmpty { urls.append(u) }
+                        let md5 = str(info, ["md5", "pic_md5"])
+                        if !md5.isEmpty {
+                            for path in ["novel-images", "novel-pic"] {
+                                let cand = "https://p6-novel.byteimg.com/origin/\(path)/\(md5)"
+                                if !urls.contains(cand) { urls.append(cand) }
+                            }
+                        }
+                        guard let first = urls.first,
+                              seen.insert(first).inserted else { continue }
+                        out.append(MangaPage(urls: urls, key: k))
+                    }
+                }
+                for v in dict.values { walk(v, inheritedKey: key) }
+            } else if let arr = node as? [Any] {
+                for v in arr { walk(v, inheritedKey: inheritedKey) }
+            }
         }
+        walk(obj, inheritedKey: "")
         return out
     }
 

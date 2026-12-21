@@ -2,6 +2,7 @@ import SwiftUI
 import AVKit
 import Foundation
 import UIKit
+import CryptoKit
 
 // MARK: 色板（文字自定义色 / 分隔线自定义色）
 private struct PaletteColor {
@@ -51,6 +52,7 @@ struct ReaderView: View {
     @ObservedObject var store = Store.shared
     @Environment(\.dismiss) private var dismiss
     @State private var showChrome = true
+    @State private var hideTask: Task<Void, Never>?
     @State private var showSettings = false
     @State private var showToc = false
 
@@ -79,12 +81,24 @@ struct ReaderView: View {
                 case .manga:
                     MangaReader(work: work, chapter: current)
                 case .drama:
-                    DramaPlayer(work: work, chapter: current)
+                    DramaPlayer(work: work, chapter: current,
+                                onPlaying: { scheduleChromeHide() },
+                                onBlocked: { showChromeNow() })
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .contentShape(Rectangle())
-            .onTapGesture { withAnimation { showChrome.toggle() } }
+            .onTapGesture { tapContent() }
+            .overlay {
+                // 短剧上下栏隐藏时：点中间唤出（盖住 VideoPlayer
+                // 控件区，第一下只唤栏，之后系统控件照常可用）
+                if work.kind == .drama, !showChrome {
+                    Color.clear
+                        .contentShape(Rectangle())
+                        .onTapGesture { showChromeNow()
+                                          scheduleChromeHide() }
+                }
+            }
             if showChrome {
                 bottomBar
             }
@@ -120,9 +134,44 @@ struct ReaderView: View {
         }
         .onAppear {
             store.updateProgress(work: work, chapter: current, total: chapters.count)
+            if work.kind == .drama { scheduleChromeHide() }
         }
+        .onDisappear { hideTask?.cancel() }
         .onChange(of: current) { ch in
             store.updateProgress(work: work, chapter: ch, total: chapters.count)
+            if work.kind == .drama {
+                showChromeNow()
+                scheduleChromeHide()
+            }
+        }
+    }
+
+    /// 点内容区：小说/漫画切换上下栏；短剧显示时点按立即隐藏，
+    /// 隐藏时由 overlay 唤出（见 body）。
+    private func tapContent() {
+        if work.kind == .drama {
+            if showChrome {
+                hideTask?.cancel()
+                withAnimation { showChrome = false }
+            }
+        } else {
+            withAnimation { showChrome.toggle() }
+        }
+    }
+
+    private func showChromeNow() {
+        hideTask?.cancel()
+        withAnimation { showChrome = true }
+    }
+
+    /// 短剧开始播放后上下栏自动隐藏：显示后 3 秒无操作隐藏
+    private func scheduleChromeHide() {
+        guard work.kind == .drama else { return }
+        hideTask?.cancel()
+        hideTask = Task {
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            guard !Task.isCancelled else { return }
+            withAnimation { showChrome = false }
         }
     }
 
@@ -529,6 +578,7 @@ struct NovelReader: View {
             reprocess()
         } catch {
             self.error = error.localizedDescription
+            onBlocked()
         }
         loading = false
     }
@@ -894,7 +944,7 @@ struct ReaderSettingsView: View {
 struct MangaReader: View {
     let work: Work
     let chapter: Chapter
-    @State private var images: [String] = []
+    @State private var pages: [API.MangaPage] = []
     @State private var error: String?
     @State private var loading = true
 
@@ -909,19 +959,8 @@ struct MangaReader: View {
             } else {
                 ScrollView {
                     LazyVStack(spacing: 0) {
-                        ForEach(images, id: \.self) { u in
-                            AsyncImage(url: URL(string: u)) { phase in
-                                switch phase {
-                                case .success(let img):
-                                    img.resizable().scaledToFit()
-                                case .failure:
-                                    Text("图片加载失败")
-                                        .foregroundColor(.secondary)
-                                        .frame(height: 200)
-                                default:
-                                    ProgressView().frame(height: 200)
-                                }
-                            }
+                        ForEach(pages, id: \.id) { page in
+                            MangaPageView(page: page)
                         }
                     }
                 }
@@ -935,8 +974,8 @@ struct MangaReader: View {
     private func load() async {
         loading = true; error = nil
         do {
-            images = try await API.mangaImages(itemId: chapter.id,
-                                               bookId: work.id)
+            pages = try await API.mangaImages(itemId: chapter.id,
+                                              bookId: work.id)
         } catch {
             self.error = error.localizedDescription
         }
@@ -944,10 +983,114 @@ struct MangaReader: View {
     }
 }
 
+/// 漫画单页：带 UA/Referer 下载；picUrl 是 AES-GCM 加密字节
+/// [IV 12][密文][tag 16]，用 picInfos 的 encrypt_key 解密
+/// （CryptoKit SealedBox combined 正是这个布局）；明文图
+/// 直接显示。候选 URL 逐个试，失败给重试。
+struct MangaPageView: View {
+    let page: API.MangaPage
+    @State private var image: UIImage?
+    @State private var failed = false
+    @State private var attempt = 0
+
+    var body: some View {
+        Group {
+            if let image {
+                Image(uiImage: image)
+                    .resizable().scaledToFit()
+            } else if failed {
+                VStack(spacing: 8) {
+                    Text("图片加载失败").foregroundColor(.secondary)
+                    Button("重试") { attempt += 1 }
+                        .buttonStyle(.bordered)
+                }
+                .frame(maxWidth: .infinity).frame(height: 200)
+            } else {
+                ProgressView()
+                    .frame(maxWidth: .infinity).frame(height: 200)
+            }
+        }
+        .task(id: attempt) { await load() }
+    }
+
+    private func load() async {
+        failed = false
+        for urlString in page.urls {
+            guard let url = URL(string: urlString) else { continue }
+            var req = URLRequest(url: url)
+            req.setValue(API.ua, forHTTPHeaderField: "User-Agent")
+            req.setValue("https://fanqienovel.com/",
+                         forHTTPHeaderField: "Referer")
+            req.timeoutInterval = 25
+            guard let (data, resp) = try? await URLSession.shared
+                    .data(for: req),
+                  (resp as? HTTPURLResponse).map({ $0.statusCode < 400 })
+                      ?? true,
+                  !data.isEmpty else { continue }
+            if let img = UIImage(data: data) {
+                image = img
+                return
+            }
+            if let plain = Self.decrypt(data, keyString: page.key),
+               let img = UIImage(data: plain) {
+                image = img
+                return
+            }
+        }
+        failed = true
+    }
+
+    /// encrypt_key 可能是 hex / base64 / 原始字符串，逐个试
+    static func decrypt(_ data: Data, keyString: String) -> Data? {
+        guard data.count > 28, !keyString.isEmpty else { return nil }
+        var candidates: [Data] = []
+        if let hex = Data(hexString: keyString) { candidates.append(hex) }
+        if let b64 = Data(base64Encoded: keyString) {
+            candidates.append(b64)
+        }
+        if let raw = keyString.data(using: .utf8) {
+            candidates.append(raw)
+        }
+        guard let box = try? AES.GCM.SealedBox(combined: data) else {
+            return nil
+        }
+        for keyData in candidates
+        where [16, 24, 32].contains(keyData.count) {
+            let key = SymmetricKey(data: keyData)
+            if let plain = try? AES.GCM.open(box, using: key) {
+                return plain
+            }
+        }
+        return nil
+    }
+}
+
+private extension Data {
+    init?(hexString: String) {
+        let s = hexString.trimmingCharacters(in: .whitespaces)
+        guard s.count >= 32, s.count % 2 == 0,
+              s.allSatisfy({ $0.isHexDigit }) else { return nil }
+        var bytes: [UInt8] = []
+        bytes.reserveCapacity(s.count / 2)
+        var idx = s.startIndex
+        while idx < s.endIndex {
+            let next = s.index(idx, offsetBy: 2)
+            guard let b = UInt8(s[idx..<next], radix: 16) else {
+                return nil
+            }
+            bytes.append(b)
+            idx = next
+        }
+        self.init(bytes)
+    }
+}
+
 // MARK: 短剧播放
 struct DramaPlayer: View {
     let work: Work
     let chapter: Chapter
+    var onPlaying: () -> Void = {}
+    var onBlocked: () -> Void = {}
     @State private var player: AVPlayer?
     @State private var error: String?
     @State private var loading = true
@@ -974,6 +1117,7 @@ struct DramaPlayer: View {
 
     private func load() async {
         loading = true; error = nil
+        onBlocked()
         player?.pause()
         do {
             let url = try await API.dramaPlayURL(seriesId: work.id, vid: chapter.id)
@@ -987,6 +1131,7 @@ struct DramaPlayer: View {
             let item = AVPlayerItem(asset: asset)
             player = AVPlayer(playerItem: item)
             player?.play()
+            onPlaying()
             // AVPlayerItem 自身失败（签名过期/403/编码不支持）不会抛错，
             // 轮询 status 把失败显出来给重试入口，避免黑屏死路
             Task {
@@ -996,6 +1141,7 @@ struct DramaPlayer: View {
                         if player?.currentItem === item {
                             error = item.error?.localizedDescription
                                 ?? "播放失败，点重试或换一集"
+                            onBlocked()
                         }
                         break
                     }
