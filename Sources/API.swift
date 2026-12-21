@@ -52,6 +52,10 @@ enum API {
         return ""
     }
 
+    static func dicts(_ v: Any?) -> [[String: Any]] {
+        v as? [[String: Any]] ?? []
+    }
+
     static func work(_ d: [String: Any], kind: WorkKind) -> Work? {
         let id = str(d, ["bookId", "book_id", "series_id", "seriesId", "id"])
         let title = PUA.decode(str(d, ["bookName", "book_name", "title", "name", "series_name"]))
