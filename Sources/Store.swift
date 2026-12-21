@@ -28,6 +28,7 @@ final class Store: ObservableObject {
     @Published var settings = AppSettings()
     @Published var shelfBg: UIImage?
     @Published var readerBg: UIImage?
+    @Published var organizeShelf = false
 
     private init() { load() }
 
@@ -36,15 +37,25 @@ final class Store: ObservableObject {
     }
 
     func load() {
-        let dec = JSONDecoder()
-        if let d = try? Data(contentsOf: file("shelf.json")),
-           let v = try? dec.decode([ShelfItem].self, from: d) { shelf = v }
-        if let d = try? Data(contentsOf: file("history.json")),
-           let v = try? dec.decode([HistoryItem].self, from: d) { history = v }
-        if let d = try? Data(contentsOf: file("settings.json")),
-           let v = try? dec.decode(AppSettings.self, from: d) { settings = v }
+        if let v: [ShelfItem] = loadFile("shelf.json") { shelf = v }
+        if let v: [HistoryItem] = loadFile("history.json") { history = v }
+        if let v: AppSettings = loadFile("settings.json") { settings = v }
         shelfBg = loadImage(settings.shelfBgFile)
         readerBg = loadImage(settings.readerBgFile)
+    }
+
+    /// 解码失败把原文件改名 .bak 留底，后续 save 写新文件，不静默覆盖
+    private func loadFile<T: Decodable>(_ name: String) -> T? {
+        let url = file(name)
+        guard let d = try? Data(contentsOf: url) else { return nil }
+        do {
+            return try JSONDecoder().decode(T.self, from: d)
+        } catch {
+            let bak = file(name + ".bak")
+            try? FileManager.default.removeItem(at: bak)
+            try? FileManager.default.moveItem(at: url, to: bak)
+            return nil
+        }
     }
 
     private func loadImage(_ name: String) -> UIImage? {
@@ -127,6 +138,7 @@ final class Store: ObservableObject {
 struct BackgroundLayer: View {
     let image: UIImage?
     let veil: Double
+    @Environment(\.colorScheme) private var scheme
     var body: some View {
         ZStack {
             Color(.systemBackground)
@@ -134,7 +146,8 @@ struct BackgroundLayer: View {
                 Image(uiImage: image)
                     .resizable()
                     .scaledToFill()
-                Color.white.opacity(veil)
+                // 深色模式用黑罩，白字才可读；浅色用白罩配黑字
+                (scheme == .dark ? Color.black : Color.white).opacity(veil)
             }
         }
         .clipped()

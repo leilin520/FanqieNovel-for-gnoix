@@ -45,11 +45,12 @@ struct RootView: View {
     @State private var showHistory = false
     @State private var showImporter = false
     @State private var importMessage: String?
+    @State private var path: [Work] = []
 
     var body: some View {
         VStack(spacing: 0) {
-            topBar
-            NavigationStack {
+            if path.isEmpty { topBar }
+            NavigationStack(path: $path) {
                 Group {
                     if selection == 0 {
                         ShelfView()
@@ -174,8 +175,7 @@ struct RootView: View {
         Menu {
             Button {
                 selection = 0
-                NotificationCenter.default.post(name: .fanqieOrganizeShelf,
-                                                object: nil)
+                store.organizeShelf = true
             } label: { Label("整理书架", systemImage: "checklist") }
             Button { showSettings = true } label: {
                 Label("设置", systemImage: "gearshape")
@@ -318,13 +318,14 @@ struct SettingsView: View {
                     Toggle("按最近阅读排序", isOn: $store.settings.sortRecent)
                 }
                 Section("关于") {
-                    Text("番茄小说 1.0.0（Gnoix 插件）")
+                    Text("番茄小说 1.1.0（Gnoix 插件）")
                     Text("界面形态参考 POf-L/Fanqie-novel-Downloader（该仓库无许可证、源码未公开，本插件全部重写，未使用其代码与图标）。内容来自番茄小说公开接口，锁定章节仅试读预览；搜索/漫画/短剧接口可能被风控拦截。")
                         .font(.footnote).foregroundColor(.secondary)
                 }
             }
             .navigationTitle("设置")
             .navigationBarTitleDisplayMode(.inline)
+            .onChange(of: store.settings) { _ in store.saveSettings() }
             .onDisappear { store.saveSettings() }
         }
     }

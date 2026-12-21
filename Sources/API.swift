@@ -24,16 +24,40 @@ enum API {
     }
 
     enum Err: LocalizedError {
-        case badURL, empty, http(Int), parse, blocked
+        case badURL, empty, http(Int), parse, emptyResult
+        case searchBlocked, needSignature, mediaBlocked, mangaBlocked
         var errorDescription: String? {
             switch self {
             case .badURL: return "地址无效"
             case .empty: return "接口返回空（可能被风控拦截，换网络再试）"
             case .http(let c): return "HTTP \(c)"
             case .parse: return "解析失败"
-            case .blocked: return "搜索被番茄风控拦截（滑块验证），请稍后再试或用书城找书"
+            case .emptyResult: return "接口返回为空，请下拉刷新或点重试"
+            case .searchBlocked:
+                return "搜索被番茄风控拦截（滑块验证），请稍后再试或用书城找书"
+            case .needSignature:
+                return "该接口需要 App 签名，无签名拿不到，后续版本考虑接入签名核心"
+            case .mediaBlocked:
+                return "漫画/短剧发现接口被风控拦截或返回为空，请稍后再试"
+            case .mangaBlocked:
+                return "漫画图片接口被风控拦截或需签名，请稍后再试"
             }
         }
+    }
+
+    /// 查询参数编码：urlQueryAllowed 不编码 &+=，关键词带这些字符会串参
+    static func enc(_ s: String) -> String {
+        var allowed = CharacterSet.urlQueryAllowed
+        allowed.remove(charactersIn: "&+=")
+        return s.addingPercentEncoding(withAllowedCharacters: allowed) ?? s
+    }
+
+    /// 封面/图片 URL 归一化：协议相对、http、首尾空白、空格
+    static func normalizeCover(_ raw: String) -> String {
+        var u = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if u.hasPrefix("//") { u = "https:" + u }
+        else if u.hasPrefix("http://") { u = "https://" + u.dropFirst(7) }
+        return u.replacingOccurrences(of: " ", with: "%20")
     }
 
     static func json(_ url: String) async throws -> [String: Any] {
@@ -62,12 +86,12 @@ enum API {
         guard !id.isEmpty, !title.isEmpty else { return nil }
         var w = Work(id: id, kind: kind, title: title)
         w.author = PUA.decode(str(d, ["author", "authorName", "author_name"]))
-        w.cover = str(d, ["thumbUri", "thumb_url", "cover", "cover_url", "poster", "image_url"])
+        w.cover = normalizeCover(str(d, ["thumbUri", "thumb_url", "cover", "cover_url", "poster", "image_url"]))
         w.intro = PUA.decode(str(d, ["abstract", "intro", "description", "desc"]))
-        w.category = str(d, ["category", "category_name", "genre"])
+        w.category = PUA.decode(str(d, ["category", "category_name"]))
         let score = str(d, ["score", "rating", "book_score"])
         if !score.isEmpty, score != "0" { w.score = score }
-        w.lastChapter = str(d, ["lastChapterTitle", "last_chapter_title"])
+        w.lastChapter = PUA.decode(str(d, ["lastChapterTitle", "last_chapter_title"]))
         if let n = d["wordNumber"] as? NSNumber { w.wordCount = n.intValue }
         if let n = d["chapter_number"] as? NSNumber { w.chapterCount = n.intValue }
         if let n = d["episode_count"] as? NSNumber { w.chapterCount = n.intValue }
@@ -127,22 +151,33 @@ enum API {
         func list(_ k: String) -> [Work] {
             works(home[k] as? [[String: Any]] ?? [], kind: .novel)
         }
-        return HomeLists(editor: list("editorList"), week: list("weekList"),
-                         boy: list("boyList"), girl: list("girlList"),
-                         update: list("updateList"))
+        let lists = HomeLists(editor: list("editorList"), week: list("weekList"),
+                              boy: list("boyList"), girl: list("girlList"),
+                              update: list("updateList"))
+        if lists.editor.isEmpty, lists.week.isEmpty, lists.boy.isEmpty,
+           lists.girl.isEmpty, lists.update.isEmpty { throw Err.emptyResult }
+        return lists
     }
 
-    /// 排行榜：type 0 男频 1 女频（精选短榜，接口上限约 9/8）
+    /// 推荐榜 type 实测（2026-12-21 curl 四组全通，type>=4 报「榜单类型错误」）：
+    /// 0=编辑推荐（与首页 SSR editorList 逐本同序，9 本男女混排）、
+    /// 1=本周热门（与 weekList 逐本同序，8 本混排）、
+    /// 2=男频推荐（6 本纯男频）、3=女频推荐（6 本女频）。
+    /// 书城男/女频传 2/3 是对的。
     static func rankRecommend(type: Int) async throws -> [Work] {
         let d = try await json("\(web)/api/rank/recommend/list?type=\(type)&limit=50&offset=0")
         let data = d["data"] as? [String: Any] ?? [:]
-        return works(data["list"] as? [[String: Any]] ?? [], kind: .novel)
+        let list = works(data["list"] as? [[String: Any]] ?? [], kind: .novel)
+        if list.isEmpty { throw Err.emptyResult }
+        return list
     }
 
     /// 热门 Top30（猜你喜欢/热搜兜底数据）
     static func top30() async throws -> [Work] {
         let d = try await json("\(web)/api/author/misc/top_book_list/v1/?limit=30&offset=0")
-        return works(d["book_list"] as? [[String: Any]] ?? [], kind: .novel)
+        let list = works(d["book_list"] as? [[String: Any]] ?? [], kind: .novel)
+        if list.isEmpty { throw Err.emptyResult }
+        return list
     }
 
     struct Category: Identifiable, Hashable {
@@ -155,12 +190,14 @@ enum API {
         let d = try await json("\(web)/api/config/list?config_key=serial_rank_category_list_common")
         let data = d["data"] as? [String: Any] ?? [:]
         let list = data["list"] as? [[String: Any]] ?? []
-        return list.compactMap { c in
+        let cats = list.compactMap { c -> Category? in
             let id = str(c, ["id"]), name = str(c, ["name"])
             guard !id.isEmpty, !name.isEmpty else { return nil }
             let groups = c["group"] as? [String] ?? []
             return Category(id: id, name: name, male: groups.contains("male"))
         }
+        if cats.isEmpty { throw Err.emptyResult }
+        return cats
     }
 
     /// 分类榜 SSR：/rank/{gender}_{rankType}_{categoryId}
@@ -173,14 +210,16 @@ enum API {
             + "&offset=0&limit=\(limit)&category_id=\(cat.id)"
             + "&rank_version=&gender=\(gender)&rankMold=\(rankMold)"
         let data = try await json(url)
-        let list = dicts((data["data"] as? [String: Any])?["book_list"])
-        return works(list, kind: .novel)
+        let list = works(dicts((data["data"] as? [String: Any])?["book_list"]),
+                         kind: .novel)
+        if list.isEmpty { throw Err.emptyResult }
+        return list
     }
 
     /// 新书榜：分类榜 rankMold=1（取该性别第一个分类）
     static func newBookRank(male: Bool) async throws -> [Work] {
         let cats = try await categories().filter { $0.male == male }
-        guard let first = cats.first else { return [] }
+        guard let first = cats.first else { throw Err.emptyResult }
         return try await categoryBooks(first, rankMold: 1)
     }
 
@@ -201,7 +240,7 @@ enum API {
                 out.append(detail)
             }
         }
-        if out.isEmpty { throw Err.parse }
+        if out.isEmpty { throw Err.emptyResult }
         return out
     }
 
@@ -209,78 +248,115 @@ enum API {
     static func publicationBooks() async throws -> [Work] {
         let data = try await json(
             web + "/api/node/publication/list?page_count=50&page_index=0")
-        let list = dicts((data["data"] as? [String: Any])?["book_list"]
-                         ?? data["book_list"]
-                         ?? (data["data"] as? [String: Any])?["list"])
-        return works(list, kind: .novel)
+        let list = works(dicts((data["data"] as? [String: Any])?["book_list"]
+                               ?? data["book_list"]
+                               ?? (data["data"] as? [String: Any])?["list"]),
+                         kind: .novel)
+        if list.isEmpty { throw Err.emptyResult }
+        return list
     }
 
     // MARK: 搜索（小说；web + app 两路）
-    /// novel.snssdk 轻量搜索（无签名实测通）：genre 0=小说 1=漫画
+    /// novel.snssdk 轻量搜索（无签名实测通）：genre 0=小说 1=漫画（4=听书版，过滤）。
+    /// 下载器走 app 签名搜索（search/tab 无签名空体，实测），无签名只能用
+    /// 轻量搜索：分页拉 4 页（offset 0/10/20/30）合并去重，精确书名排前，
+    /// 避免只看第一页漏掉目标书。
     static func snssdkSearch(_ keyword: String, genre: Int) async throws -> [Work] {
-        let q = keyword.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? keyword
-        let url = "https://novel.snssdk.com/api/novel/channel/homepage/search/search/v1/?aid=1967&q=\(q)&offset=0"
-        let d = try await json(url)
-        let list = ((d["data"] as? [String: Any])?["ret_data"] as? [[String: Any]]) ?? []
+        var all: [[String: Any]] = []
+        var anyOK = false
+        for offset in [0, 10, 20, 30] {
+            let url = "https://novel.snssdk.com/api/novel/channel/homepage/search/search/v1/?aid=1967&q=\(enc(keyword))&offset=\(offset)"
+            guard let d = try? await json(url) else { continue }
+            anyOK = true
+            let list = ((d["data"] as? [String: Any])?["ret_data"] as? [[String: Any]]) ?? []
+            if list.isEmpty { break }
+            all.append(contentsOf: list)
+        }
+        if !anyOK { throw Err.searchBlocked }
         let kind: WorkKind = genre == 1 ? .manga : .novel
-        return works(list.filter {
-            (($0["genre"] as? NSNumber)?.intValue ?? 0) == genre
+        let wanted: Set<Int> = [genre]
+        let filtered = works(all.filter { item in
+            let g: Int?
+            if let n = item["genre"] as? NSNumber { g = n.intValue }
+            else if let str = item["genre"] as? String { g = Int(str) }
+            else { g = nil }
+            guard let g else { return false }
+            return wanted.contains(g)
         }, kind: kind)
+        return filtered.sorted { a, b in
+            rank(a.title, keyword) < rank(b.title, keyword)
+        }
+    }
+
+    private static func rank(_ title: String, _ keyword: String) -> Int {
+        if title == keyword { return 0 }
+        if title.hasPrefix(keyword) { return 1 }
+        if title.contains(keyword) { return 2 }
+        return 3
     }
 
     static func searchNovel(_ keyword: String, authorMode: Bool) async throws -> [Work] {
+        // 任一路接口成功（含 0 结果）即返回，不把「没搜到」报成风控
         if let list = try? await snssdkSearch(keyword, genre: 0), !list.isEmpty {
             return filterAuthor(list, keyword, authorMode)
         }
-        let q = keyword.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? keyword
         // 1) web 搜索
-        if let d = try? await json("\(web)/api/author/search/search_book/v1?query_word=\(q)&limit=30&offset=0"),
+        if let d = try? await json("\(web)/api/author/search/search_book/v1?query_word=\(enc(keyword))&limit=30&offset=0"),
            let data = d["data"] as? [String: Any],
-           let list = data["search_book_data_list"] as? [[String: Any]], !list.isEmpty {
+           let list = data["search_book_data_list"] as? [[String: Any]] {
             return filterAuthor(works(list, kind: .novel), keyword, authorMode)
         }
-        // 2) app 搜索 tab
-        if let list = try? await appSearch(keyword, tabType: 3), !list.isEmpty {
+        // 2) app 搜索 tab（需签名，手机网络或有不同表现）
+        if let list = try? await appSearch(keyword, tabType: 3) {
             return filterAuthor(list, keyword, authorMode)
         }
-        throw Err.blocked
+        if let list = try? await snssdkSearch(keyword, genre: 0) {
+            return filterAuthor(list, keyword, authorMode)
+        }
+        throw Err.searchBlocked
     }
 
     private static func filterAuthor(_ list: [Work], _ keyword: String, _ authorMode: Bool) -> [Work] {
         guard authorMode else { return list }
-        let hit = list.filter { $0.author.contains(keyword) }
-        return hit.isEmpty ? list : hit
+        // 搜作者无匹配返回空，不兜底成搜书结果
+        return list.filter { $0.author.contains(keyword) }
     }
 
-    /// 漫画/短剧发现：bookmall/tab/v 无签名实测通
-    /// （漫画 tab_type=9 用 aid=8662 才有排行榜/热门推荐；
-    ///  短剧 tab_type=8 找剧。搜索/取流需签名，见 dramaPlayURL 说明。）
+    /// 漫画/短剧发现。实测（2026-12-21）：bookmall/tab 无签名返回的是
+    /// 小说推荐（tab_type 被忽略，genre 全是小说），不能当漫画/短剧用；
+    /// 下载器的漫画/短剧走 app 签名接口。无签名可行路：
+    /// 漫画用轻量搜索 genre=1 按热门词聚合出热门推荐；
+    /// 短剧无无签名接口，明确提示需签名（不拿小说冒充）。
     static func mediaDiscovery(kind: WorkKind) async throws -> [Work] {
-        let tab = kind == .manga ? 9 : 8
-        let hosts = ["api5-normal-sinfonlinea.fqnovel.com",
-                     "api5-normal-lf.fqnovel.com", "reading.snssdk.com"]
-        for host in hosts {
-            let url = "https://\(host)/reading/bookapi/bookmall/tab/v?aid=8662&tab_type=\(tab)&iid=466614373180439&device_id=466614373180439&version_code=73532&device_platform=android&os_version=14&device_type=23127PN0CC"
-            guard let d = try? await json(url) else { continue }
-            var found: [Work] = []
-            collectBookData(d, kind: kind, into: &found)
-            if !found.isEmpty {
-                var seen = Set<String>()
-                return found.filter { seen.insert($0.id).inserted }
+        if kind == .manga {
+            var out: [Work] = []
+            var seen = Set<String>()
+            for kw in ["漫画", "玄幻", "都市", "恋爱"] {
+                if let list = try? await snssdkSearch(kw, genre: 1) {
+                    for w in list where seen.insert(w.id).inserted { out.append(w) }
+                }
+                if out.count >= 30 { break }
             }
+            if !out.isEmpty { return Array(out.prefix(40)) }
+            throw Err.mediaBlocked
         }
-        throw Err.blocked
+        throw Err.needSignature
+    }
+
+    /// 短剧搜索：app search/tab 需签名；无签名时明确报错，不返回小说结果冒充。
+    static func searchDrama(_ keyword: String) async throws -> [Work] {
+        try await appSearch(keyword, tabType: 11)
     }
 
     /// app 搜索 tab（需签名，无签名空体；保留尝试，手机网络或有不同表现）
     static func appSearch(_ keyword: String, tabType: Int) async throws -> [Work] {
-        let q = keyword.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? keyword
+        let q = enc(keyword)
         let kind: WorkKind = tabType == 8 ? .manga : (tabType == 11 ? .drama : .novel)
         let url = "https://api5-normal-lf.fqnovel.com/reading/bookapi/search/tab/v?aid=1967&iid=466614373180439&version_code=999&tab_type=\(tabType)&q=\(q)"
         let d = try await json(url)
         var found: [Work] = []
         collectBookData(d, kind: kind, into: &found)
-        if found.isEmpty { throw Err.blocked }
+        if found.isEmpty { throw Err.needSignature }
         var seen = Set<String>()
         return found.filter { seen.insert($0.id).inserted }
     }
@@ -291,11 +367,14 @@ enum API {
             if let bd = dict["book_data"] as? [String: Any], let w = work(bd, kind: kind) {
                 into.append(w)
             }
-            if let sd = dict["series_data"] as? [String: Any], let w = work(sd, kind: kind) {
-                into.append(w)
-            }
-            if let vd = dict["video_data"] as? [String: Any], let w = work(vd, kind: kind) {
-                into.append(w)
+            // series/video 是短剧数据，搜小说时不能重标成小说
+            if kind != .novel {
+                if let sd = dict["series_data"] as? [String: Any], let w = work(sd, kind: kind) {
+                    into.append(w)
+                }
+                if let vd = dict["video_data"] as? [String: Any], let w = work(vd, kind: kind) {
+                    into.append(w)
+                }
             }
             if let bl = dict["book_List"] as? [[String: Any]] {
                 into.append(contentsOf: bl.compactMap { work($0, kind: kind) })
@@ -342,12 +421,12 @@ enum API {
         let d = try await json("\(web)/api/book/info?bookId=\(id)")
         guard let data = d["data"] as? [String: Any],
               var w = work(data, kind: .novel) else { throw Err.parse }
-        w.author = str(data, ["authorName", "author"])
+        w.author = PUA.decode(str(data, ["authorName", "author"]))
         if let catStr = data["categoryV2"] as? String,
            let cd = catStr.data(using: .utf8),
            let arr = try? JSONSerialization.jsonObject(with: cd) as? [[String: Any]],
            let first = arr.first {
-            w.category = str(first, ["Name", "name"])
+            w.category = PUA.decode(str(first, ["Name", "name"]))
         }
         if let n = data["wordNumber"] as? NSNumber { w.wordCount = n.intValue }
         w.finished = (data["creationStatus"] as? NSNumber)?.intValue == 0
@@ -373,17 +452,29 @@ enum API {
         if out.isEmpty, let ids = data["allItemIds"] as? [String] {
             out = ids.enumerated().map { Chapter(id: $0.element, title: "第\($0.offset + 1)章", index: $0.offset) }
         }
+        if out.isEmpty { throw Err.emptyResult }
         return out
     }
 
-    /// 正文：SSR reader.chapterData.content + PUA 解码。
-    /// 锁定章服务端只给约 200 字预览（与书源一致，属站点限制）。
+    /// 正文：先试 app 全文接口（batch_full/full，下载器同路；无签名时
+    /// 机房 IP 空体，手机网络可能放行），拿到长文直接用；
+    /// 不行再回退 SSR reader.chapterData.content + PUA 解码
+    /// （锁定章 SSR 只给约 200 字预览）。
     static func novelContent(itemId: String) async throws -> (title: String, text: String, locked: Bool) {
+        if let full = await appFullContent(itemId: itemId), full.text.count > 400 {
+            return full
+        }
         let s = try await initialState("\(web)/reader/\(itemId)")
         let reader = s["reader"] as? [String: Any] ?? [:]
         let cd = reader["chapterData"] as? [String: Any] ?? [:]
         let raw = cd["content"] as? String ?? ""
         guard !raw.isEmpty else { throw Err.parse }
+        let text = cleanChapterText(raw)
+        return (PUA.decode(str(cd, ["title"])), text,
+                (cd["isChapterLock"] as? Bool) ?? false)
+    }
+
+    static func cleanChapterText(_ raw: String) -> String {
         var text = raw
             .replacingOccurrences(of: "</p>", with: "\n")
             .replacingOccurrences(of: "<p>", with: "")
@@ -393,8 +484,42 @@ enum API {
         text = PUA.decode(text)
         let lines = text.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }
             .filter { !$0.isEmpty }
-        return (PUA.decode(str(cd, ["title"])), lines.joined(separator: "\n"),
-                (cd["isChapterLock"] as? Bool) ?? false)
+        return lines.joined(separator: "\n")
+    }
+
+    /// app 全文接口多路尝试；响应结构 data.<item_id>.content 或 data.content
+    static func appFullContent(itemId: String) async -> (title: String, text: String, locked: Bool)? {
+        let hosts = ["api5-normal-lf.fqnovel.com", "api5-normal-sinfonlineb.fqnovel.com",
+                     "api5-normal-sinfonlinea.fqnovel.com", "reading.snssdk.com"]
+        var urls: [String] = []
+        for host in hosts {
+            urls.append("https://\(host)/reading/reader/batch_full/v?aid=1967&version_code=999&item_ids=\(itemId)")
+            urls.append("https://\(host)/reading/reader/full/v?aid=1967&version_code=999&item_id=\(itemId)")
+        }
+        urls.append("\(web)/api/reader/full?itemId=\(itemId)")
+        for u in urls {
+            guard let d = try? await json(u) else { continue }
+            if let found = extractFullContent(d, itemId: itemId) { return found }
+        }
+        return nil
+    }
+
+    private static func extractFullContent(_ obj: Any, itemId: String)
+        -> (title: String, text: String, locked: Bool)? {
+        if let dict = obj as? [String: Any] {
+            if let raw = dict["content"] as? String, raw.count > 400 {
+                return (PUA.decode(str(dict, ["title", "chapter_title"])),
+                        cleanChapterText(raw), false)
+            }
+            for v in dict.values {
+                if let f = extractFullContent(v, itemId: itemId) { return f }
+            }
+        } else if let arr = obj as? [Any] {
+            for v in arr {
+                if let f = extractFullContent(v, itemId: itemId) { return f }
+            }
+        }
+        return nil
     }
 
     // MARK: 漫画 / 短剧（app 接口，无签名尽力而为）
@@ -404,7 +529,7 @@ enum API {
             return try await novelChapters(bookId)
         }
         if kind == .drama {
-            throw Err.blocked
+            throw Err.needSignature
         }
         let hosts = ["api5-normal-lf.fqnovel.com", "reading.snssdk.com",
                      "api5-normal-sinfonlineb.fqnovel.com"]
@@ -422,7 +547,7 @@ enum API {
         if kind == .manga, let ch = try? await novelChapters(bookId), !ch.isEmpty {
             return ch
         }
-        throw Err.blocked
+        throw Err.needSignature
     }
 
     private static func collectChapters(_ obj: Any, into: inout [Chapter]) {
@@ -464,7 +589,7 @@ enum API {
                 if !imgs.isEmpty { return imgs }
             }
         }
-        throw Err.blocked
+        throw Err.mangaBlocked
     }
 
     static func extractImageURLs(_ text: String) -> [String] {
@@ -473,8 +598,8 @@ enum API {
         if let re = try? NSRegularExpression(pattern: pattern) {
             let ns = text as NSString
             for m in re.matches(in: text, range: NSRange(location: 0, length: ns.length)) {
-                let u = ns.substring(with: m.range)
-                    .replacingOccurrences(of: "\\/", with: "/")
+                let u = normalizeCover(ns.substring(with: m.range)
+                    .replacingOccurrences(of: "\\/", with: "/"))
                 if !out.contains(u) { out.append(u) }
             }
         }
@@ -496,7 +621,7 @@ enum API {
                 if let url = extractVideoURL(text) { return url }
             }
         }
-        throw Err.blocked
+        throw Err.needSignature
     }
 
     static func extractVideoURL(_ text: String) -> URL? {

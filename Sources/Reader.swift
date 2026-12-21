@@ -139,7 +139,7 @@ struct NovelReader: View {
     var body: some View {
         ZStack {
             if store.readerBg == nil {
-                bgColors[min(rs.bgIndex, bgColors.count - 1)]
+                bgColors[max(0, min(rs.bgIndex, bgColors.count - 1))]
                     .ignoresSafeArea()
             }
             if loading {
@@ -171,9 +171,13 @@ struct NovelReader: View {
                     }
                     .padding(.horizontal, rs.pagePadding)
                     .padding(.vertical, 60)
-                    .foregroundColor(rs.bgIndex == 3 && store.readerBg == nil
-                                     ? .white : .primary)
+                    // 无背景图时底色固定，字色按底色定，深色模式不白字白底；
+                    // 有背景图时 veil 已按模式罩黑/白，字色跟随系统
+                    .foregroundColor(store.readerBg == nil
+                                     ? (rs.bgIndex == 3 ? .white : .black)
+                                     : .primary)
                 }
+                .id(chapter.id)
             }
         }
         .task(id: chapter.id) { await load() }
@@ -243,7 +247,7 @@ struct ReaderSettingsView: View {
             }
             .navigationTitle("阅读排版")
             .navigationBarTitleDisplayMode(.inline)
-            .onChange(of: store.settings.reader.fontSize) { _ in store.saveSettings() }
+            .onChange(of: store.settings) { _ in store.saveSettings() }
             .onDisappear { store.saveSettings() }
         }
     }
@@ -303,6 +307,7 @@ struct MangaReader: View {
                         }
                     }
                 }
+                .id(chapter.id)
             }
         }
         .task(id: chapter.id) { await load() }
@@ -313,7 +318,7 @@ struct MangaReader: View {
         do {
             images = try await API.mangaImages(itemId: chapter.id)
         } catch {
-            self.error = "漫画图片接口被风控拦截或需签名：\(error.localizedDescription)"
+            self.error = error.localizedDescription
         }
         loading = false
     }
@@ -357,7 +362,7 @@ struct DramaPlayer: View {
             player = AVPlayer(playerItem: item)
             player?.play()
         } catch {
-            self.error = "短剧取流被风控拦截或需签名：\(error.localizedDescription)"
+            self.error = error.localizedDescription
         }
         loading = false
     }

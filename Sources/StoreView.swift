@@ -103,7 +103,7 @@ struct NovelStoreView: View {
                 } else if let error {
                     LoadStateView(message: error) { Task { await load() } }
                 } else if works.isEmpty {
-                    LoadStateView(message: "暂无内容，下拉或点重试")
+                    LoadStateView(message: "暂无内容，下拉或点重试") { Task { await load() } }
                 } else {
                     WorkListView(works: works, grid: grid, ranked: section == 0)
                 }
@@ -118,7 +118,7 @@ struct NovelStoreView: View {
     private var categoryChips: some View {
         VStack(alignment: .leading, spacing: 8) {
             ChipRow(items: ["男频", "女频"], selected: $gender)
-                .onChange(of: gender) { _ in Task { await loadCategories() } }
+                .onChange(of: gender) { _ in Task { await load() } }
             let cats = categories.filter { $0.male == (gender == 0) }
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 76), spacing: 8)],
                       spacing: 8) {
@@ -141,9 +141,9 @@ struct NovelStoreView: View {
         }
     }
 
-    private func loadCategories() async {
+    private func loadCategories() async throws {
         if categories.isEmpty {
-            categories = (try? await API.categories()) ?? []
+            categories = try await API.categories()
         }
         let cats = categories.filter { $0.male == (gender == 0) }
         if selectedCategory == nil || selectedCategory?.male != (gender == 0) {
@@ -169,10 +169,12 @@ struct NovelStoreView: View {
                     works = try await API.newBookRank(male: gender == 0)
                 }
             case 1:
-                await loadCategories()
-                if let cat = selectedCategory {
-                    works = try await API.categoryBooks(cat)
+                try await loadCategories()
+                guard let cat = selectedCategory else {
+                    works = []
+                    throw API.Err.emptyResult
                 }
+                works = try await API.categoryBooks(cat)
             default:
                 // 猜你喜欢：热门 Top30 + 首页编辑推荐合并
                 if tab == 2 {
@@ -186,6 +188,7 @@ struct NovelStoreView: View {
                         var seen = Set(list.map(\.id))
                         list += extra.filter { seen.insert($0.id).inserted }
                     }
+                    if list.isEmpty { throw API.Err.emptyResult }
                     works = list
                 }
             }
@@ -199,12 +202,13 @@ struct NovelStoreView: View {
             }
         } catch {
             self.error = error.localizedDescription
+            works = []
         }
         loading = false
     }
 }
 
-// MARK: 漫画 / 短剧书城（照原版：分类/热门推荐/搜索框）
+// MARK: 漫画 / 短剧书城（v1 只有热门推荐一个发现接口，不假装排行榜/分类）
 struct MediaStoreView: View {
     let kind: WorkKind
     @ObservedObject var store = Store.shared
@@ -228,17 +232,13 @@ struct MediaStoreView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 HStack(spacing: 10) {
-                    ForEach(kind == .drama ? ["排行榜", "分类", "热门推荐"]
-                            : ["分类", "热门推荐"], id: \.self) { t in
-                        Button(t) { mode = t; Task { await load() } }
-                            .font(.body.weight(mode == t ? .bold : .medium))
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 12)
-                            .background(mode == t ? Color.accentColor.opacity(0.18)
-                                        : Color.secondary.opacity(0.12),
-                                        in: RoundedRectangle(cornerRadius: 12))
-                            .foregroundColor(mode == t ? .accentColor : .primary)
-                    }
+                    Text("热门推荐")
+                        .font(.body.weight(.bold))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 12)
+                        .background(Color.accentColor.opacity(0.18),
+                                    in: RoundedRectangle(cornerRadius: 12))
+                        .foregroundColor(.accentColor)
                     GridToggle(grid: grid)
                 }
                 .padding(.horizontal, 16)
@@ -258,9 +258,11 @@ struct MediaStoreView: View {
                 if loading {
                     ProgressView().frame(maxWidth: .infinity).padding(.vertical, 50)
                 } else if let error {
-                    LoadStateView(message: error) { Task { await load() } }
+                    LoadStateView(message: error) { Task { await reload() } }
                 } else if works.isEmpty {
-                    LoadStateView(message: "输入关键词后开始检索")
+                    LoadStateView(message: mode == "搜索"
+                                  ? "没有搜到，换个关键词试试"
+                                  : "暂无内容，下拉刷新试试")
                 } else {
                     Text("\(mode) · \(works.count) 条结果")
                         .font(.subheadline).foregroundColor(.secondary)
@@ -271,14 +273,21 @@ struct MediaStoreView: View {
             .padding(.top, 4)
             .padding(.bottom, 24)
         }
-        .refreshable { await load() }
+        .refreshable { await reload() }
         .task { if works.isEmpty { await load() } }
+        .onChange(of: keyword) { if $0.isEmpty && mode == "搜索" { Task { await load() } } }
+    }
+
+    /// 搜索态刷新重跑搜索，热门态刷新重跑发现
+    private func reload() async {
+        if mode == "搜索" { await search() } else { await load() }
     }
 
     private func load() async {
         loading = true; error = nil
         do {
             works = try await API.mediaDiscovery(kind: kind)
+            mode = "热门推荐"
         } catch {
             self.error = error.localizedDescription
             works = []
@@ -289,12 +298,13 @@ struct MediaStoreView: View {
     private func search() async {
         let kw = keyword.trimmingCharacters(in: .whitespaces)
         guard !kw.isEmpty else { return }
+        mode = "搜索"
         loading = true; error = nil
         do {
             if kind == .manga {
                 works = try await API.snssdkSearch(kw, genre: 1)
             } else {
-                works = try await API.appSearch(kw, tabType: 11)
+                works = try await API.searchDrama(kw)
             }
             mode = "搜索"
         } catch {

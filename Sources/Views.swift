@@ -5,7 +5,7 @@ import PhotosUI
 struct CoverView: View {
     let url: String
     var body: some View {
-        AsyncImage(url: URL(string: url)) { phase in
+        AsyncImage(url: URL(string: API.normalizeCover(url))) { phase in
             switch phase {
             case .success(let img):
                 img.resizable().scaledToFill()
@@ -176,8 +176,8 @@ struct LoadStateView: View {
 struct ShelfView: View {
     @ObservedObject var store = Store.shared
     @State private var filter = 0
-    @State private var organizing = false
     @State private var selected = Set<String>()
+    private var organizing: Bool { store.organizeShelf }
 
     private var items: [ShelfItem] {
         let all = store.sortedShelf
@@ -228,26 +228,33 @@ struct ShelfView: View {
                 }
             }
             .padding(.top, 8)
-            .padding(.bottom, 24)
+            .padding(.bottom, organizing ? 96 : 24)
         }
-        .toolbar {
+        // 整理控制放页内底部悬浮条：导航栏隐藏，.toolbar 会被吞
+        .overlay(alignment: .bottom) {
             if organizing {
-                ToolbarItem(placement: .navigationBarTrailing) {
+                HStack(spacing: 16) {
+                    Button("完成") {
+                        store.organizeShelf = false
+                        selected = []
+                    }
+                    Spacer()
+                    Text("已选 \(selected.count) 本")
+                        .font(.subheadline).foregroundColor(.secondary)
+                    Spacer()
                     Button("删除所选", role: .destructive) {
                         store.removeFromShelf(selected)
                         selected = []
-                        organizing = false
+                        store.organizeShelf = false
                     }
                     .disabled(selected.isEmpty)
                 }
-                ToolbarItem(placement: .navigationBarLeading) {
-                    Button("完成") { organizing = false; selected = [] }
-                }
+                .padding(.horizontal, 20).padding(.vertical, 12)
+                .background(.ultraThinMaterial, in: Capsule())
+                .shadow(color: .black.opacity(0.15), radius: 8, y: 2)
+                .padding(.horizontal, 16)
+                .padding(.bottom, 12)
             }
-        }
-        .onReceive(NotificationCenter.default.publisher(
-            for: .fanqieOrganizeShelf)) { _ in
-            organizing = true
         }
     }
 
@@ -290,10 +297,6 @@ struct ShelfView: View {
             }
         }
     }
-}
-
-extension Notification.Name {
-    static let fanqieOrganizeShelf = Notification.Name("fanqieOrganizeShelf")
 }
 
 // MARK: 搜索（只搜小说，含热搜榜）
@@ -387,6 +390,9 @@ struct SearchView: View {
         }
         .navigationTitle("搜索小说")
         .navigationBarTitleDisplayMode(.inline)
+        .onChange(of: keyword) { kw in
+            if kw.isEmpty { searched = false; error = nil; results = [] }
+        }
         .task { if hot.isEmpty { hot = await API.hotSearch() } }
     }
 
@@ -412,6 +418,7 @@ struct DetailView: View {
     @State private var loading = true
     @State private var error: String?
     @State private var reading: Chapter?
+    private var isLocal: Bool { work.id.hasPrefix("local:") }
 
     var body: some View {
         ScrollView {
@@ -427,7 +434,7 @@ struct DetailView: View {
                         }
                         Text([work.category,
                               work.score.isEmpty ? "" : "\(work.score) 分",
-                              work.finished ? "已完结" : "连载中",
+                              isLocal ? "" : (work.finished ? "已完结" : "连载中"),
                               work.wordCount > 0 ? "\(work.wordCount / 10000)万字" : ""]
                             .filter { !$0.isEmpty }.joined(separator: " · "))
                             .font(.caption).foregroundColor(.secondary)
@@ -470,12 +477,20 @@ struct DetailView: View {
                 if !work.intro.isEmpty {
                     Text(work.intro).font(.body).foregroundColor(.primary)
                 }
+                if isLocal {
+                    LoadStateView(message: "本地书阅读后续版本支持")
+                } else {
                 Text(work.kind == .drama ? "选集" : "目录")
                     .font(.headline)
                 if loading {
                     ProgressView().frame(maxWidth: .infinity).padding(.vertical, 30)
                 } else if let error {
-                    LoadStateView(message: error) { Task { await load() } }
+                    // 短剧签名限制重试无意义，不给重试按钮
+                    if work.kind == .drama {
+                        LoadStateView(message: error)
+                    } else {
+                        LoadStateView(message: error) { Task { await load() } }
+                    }
                 } else {
                     LazyVStack(spacing: 0) {
                         ForEach(chapters) { ch in
@@ -497,9 +512,11 @@ struct DetailView: View {
                         }
                     }
                 }
+                }
             }
             .padding(16)
         }
+        .toolbar(.visible, for: .navigationBar)
         .navigationTitle(work.title)
         .navigationBarTitleDisplayMode(.inline)
         .fullScreenCover(item: $reading) { ch in
@@ -509,6 +526,8 @@ struct DetailView: View {
     }
 
     private func load() async {
+        // 本地导入书不调接口，直接占位
+        if isLocal { loading = false; error = nil; chapters = []; return }
         loading = true; error = nil
         do {
             if work.kind == .novel {

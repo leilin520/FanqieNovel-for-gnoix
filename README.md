@@ -21,27 +21,31 @@ App 源码在另一未公开仓库。本插件全部重写，未使用其任何�
   全参数、出版书单、详情、目录、章节正文 PUA 解码）+ 首页 SSR；
   完结榜无独立接口，用书库完结筛选逐本补明文。锁定章节服务器只
   下发约 200 字试读预览，全文不在客户端。
-- 搜索/热搜：novel.snssdk.com 轻量搜索无签名通（genre 分小说/漫画）；
-  热搜词 search/cue/v 通。Web 搜索有滑块验证、App 搜索需签名。
-- 漫画：无签名完整链路——bookmall/tab tab_type=9（aid=8662）发现/
-  排行榜/热门推荐、轻量搜索 genre=1、官网目录、reader 页 content
-  PUA 反解图片链接。
-- 短剧：无签名只能发现层（bookmall tab_type=8 找剧列表）；剧集列表、
-  取流、搜索、分类筛选全部需 mssdk 签名，插件内明确提示，
-  后续考虑接入签名核心（如映果的 lvguo-core）。
+- 搜索/热搜：novel.snssdk.com 轻量搜索无签名通（genre 0 小说/1 漫画，分页 4 页合并、精确书名排前）；热搜词 search/cue/v 通。
+  下载器走 App 签名搜索（search/tab 无签名空体，2026-12-21 实测），
+  个别书轻量搜索仍可能搜不到。
+- 章节全文：先试 App 全文接口 batch_full/full（下载器同路，无签名
+  机房 IP 空体、手机网络可能放行），不行回退官网 SSR（锁定章只有
+  约 200 字试读）。下载器能看完是因其带 App 签名。
+- 漫画：轻量搜索 genre=1 热门词聚合发现 + 搜索、官网目录、reader
+  页 content PUA 反解图片链接。bookmall/tab 实测返回小说推荐
+  （tab_type 被忽略），不用。
+- 短剧：发现/搜索/剧集/取流全部需 App 签名，无签名接口不存在，
+  插件内明确提示，后续考虑接入签名核心（如映果的 lvguo-core）。
 
 ## 编译
 
 GitHub Actions 手动触发（Actions → Build fanqie plugin →
-Run workflow），产出 fanqie.gnoixplugin.zip 并自动发 Release。
+Run workflow），产出 Artifacts 里的 fanqie.gnoixplugin.zip（lei 决定不同步到 Release）。
 在 Gnoix 插件管理里导入 zip（不要导入文件夹），导入后重启 Gnoix。
 
 ## 工作台内更新
 
 manifest 带 `updateURL` 指向本仓库 GitHub Releases API
 （`https://api.github.com/repos/leilin520/FanqieNovelDownloader-for-gnoix/releases/latest`）。
-CI 每次编译自动发 Release（tag `v<版本号>`，资产
-`fanqie.gnoixplugin.zip`），Gnoix 插件工作台按 SemVer 对比
+CI 目前只出 Artifacts、不发 Release（lei 决定），工作台更新暂
+不触发；以后恢复发 Release（tag `v<版本号>`，资产
+`fanqie.gnoixplugin.zip`）后，Gnoix 插件工作台按 SemVer 对比
 tag 与已装版本，检测到新版显示「可更新」，点更新自动下载、
 校验 SHA-256（GitHub 资产 digest）并覆盖安装。升版时同步改
 manifest.json 的 version 与 Info.plist 版本号。
