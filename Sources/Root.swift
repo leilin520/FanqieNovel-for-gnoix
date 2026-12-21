@@ -1,0 +1,331 @@
+import SwiftUI
+import PhotosUI
+import UniformTypeIdentifiers
+
+/// 背景图选择行（书架/阅读共用）
+struct BackgroundPickerRow: View {
+    let title: String
+    let reader: Bool
+    @ObservedObject var store = Store.shared
+    @State private var item: PhotosPickerItem?
+
+    var body: some View {
+        HStack {
+            Text(title)
+            Spacer()
+            PhotosPicker(selection: $item, matching: .images) {
+                Text((reader ? store.readerBg : store.shelfBg) == nil
+                     ? "选择图片" : "更换图片")
+            }
+            if (reader ? store.readerBg : store.shelfBg) != nil {
+                Button("清除", role: .destructive) {
+                    store.setBackground(nil, reader: reader)
+                }
+            }
+        }
+        .onChange(of: item) { newItem in
+            guard let newItem else { return }
+            Task {
+                if let data = try? await newItem.loadTransferable(type: Data.self),
+                   let img = UIImage(data: data) {
+                    store.setBackground(img, reader: reader)
+                }
+            }
+        }
+    }
+}
+
+/// 根视图：顶栏跟己阅插件版一样——左番茄图标（纯展示），
+/// 中间书架|书城胶囊，右边搜索+功能按钮。首页书架。
+struct RootView: View {
+    @ObservedObject var store = Store.shared
+    @State private var selection = 0
+    @State private var showSearch = false
+    @State private var showSettings = false
+    @State private var showHistory = false
+    @State private var showImporter = false
+    @State private var importMessage: String?
+
+    var body: some View {
+        VStack(spacing: 0) {
+            topBar
+            NavigationStack {
+                Group {
+                    if selection == 0 {
+                        ShelfView()
+                    } else {
+                        StoreView()
+                    }
+                }
+                .navigationDestination(for: Work.self) { w in
+                    DetailView(work: w)
+                }
+                .toolbar(.hidden, for: .navigationBar)
+            }
+        }
+        .background {
+            BackgroundLayer(image: store.shelfBg, veil: store.settings.veil)
+                .ignoresSafeArea()
+        }
+        .sheet(isPresented: $showSearch) {
+            NavigationStack {
+                SearchView()
+                    .navigationDestination(for: Work.self) { w in
+                        DetailView(work: w)
+                    }
+            }
+        }
+        .sheet(isPresented: $showSettings) { SettingsView() }
+        .sheet(isPresented: $showHistory) {
+            NavigationStack {
+                HistoryView()
+                    .navigationDestination(for: Work.self) { w in
+                        DetailView(work: w)
+                    }
+            }
+        }
+        .fileImporter(isPresented: $showImporter,
+                      allowedContentTypes: [.plainText, .epub],
+                      allowsMultipleSelection: false) { result in
+            switch result {
+            case .success(let urls):
+                if let url = urls.first {
+                    importLocal(url)
+                }
+            case .failure(let e):
+                importMessage = e.localizedDescription
+            }
+        }
+        .alert("导入", isPresented: Binding(
+            get: { importMessage != nil },
+            set: { if !$0 { importMessage = nil } })) {
+            Button("好", role: .cancel) {}
+        } message: {
+            Text(importMessage ?? "")
+        }
+    }
+
+    private var topBar: some View {
+        GeometryReader { geo in
+            let inner = geo.size.width - 24
+            let segmentWidth = min(200, max(150, inner - 184))
+            let side = max(0, (inner - segmentWidth) / 2)
+            HStack(spacing: 0) {
+                // 番茄小说图标（无效果，纯展示）
+                ZStack {
+                    Circle().fill(Color.red.opacity(0.9))
+                    Text("🍅").font(.system(size: 22))
+                }
+                .frame(width: 38, height: 38)
+                .frame(width: side, alignment: .leading)
+                .accessibilityLabel("番茄小说")
+                segment
+                    .frame(width: segmentWidth)
+                HStack(spacing: 4) {
+                    Button { showSearch = true } label: {
+                        Image(systemName: "magnifyingglass")
+                            .font(.system(size: 20, weight: .semibold))
+                            .frame(width: 32, height: 42)
+                    }
+                    .accessibilityLabel("搜索小说")
+                    functionMenu
+                }
+                .frame(width: side, alignment: .trailing)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+        }
+        .frame(height: 56)
+        .background(.ultraThinMaterial, in: Capsule())
+        .padding(.horizontal, 10)
+        .padding(.top, 2)
+    }
+
+    private var segment: some View {
+        HStack(spacing: 2) {
+            ForEach([(0, "书架"), (1, "书城")], id: \.0) { i, t in
+                Button {
+                    withAnimation(.easeInOut(duration: 0.18)) { selection = i }
+                } label: {
+                    Text(t)
+                        .font(.system(size: 15,
+                                      weight: selection == i ? .semibold : .medium))
+                        .foregroundColor(selection == i ? .black : .primary)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 32)
+                        .background {
+                            if selection == i {
+                                Capsule().fill(Color.white)
+                                    .shadow(color: .black.opacity(0.15),
+                                            radius: 3, x: 0, y: 1)
+                            }
+                        }
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(3)
+        .background(Color.secondary.opacity(0.18), in: Capsule())
+    }
+
+    /// 功能按钮跟己阅一样
+    private var functionMenu: some View {
+        Menu {
+            Button {
+                selection = 0
+                NotificationCenter.default.post(name: .fanqieOrganizeShelf,
+                                                object: nil)
+            } label: { Label("整理书架", systemImage: "checklist") }
+            Button { showSettings = true } label: {
+                Label("设置", systemImage: "gearshape")
+            }
+            Button { showImporter = true } label: {
+                Label("导入本地文件", systemImage: "doc.badge.plus")
+            }
+            Button { showHistory = true } label: {
+                Label("阅读记录", systemImage: "clock.arrow.circlepath")
+            }
+            Button { showSettings = true } label: {
+                Label("自定义背景", systemImage: "photo")
+            }
+            Menu {
+                Button {
+                    store.settings.shelfGrid = true; store.saveSettings()
+                } label: {
+                    Label("图册", systemImage: store.settings.shelfGrid
+                          ? "checkmark" : "square.grid.2x2")
+                }
+                Button {
+                    store.settings.shelfGrid = false; store.saveSettings()
+                } label: {
+                    Label("列表", systemImage: store.settings.shelfGrid
+                          ? "list.bullet" : "checkmark")
+                }
+            } label: { Label("布局", systemImage: "square.grid.2x2") }
+            Menu {
+                ForEach([("小", 0.85), ("中", 1.0), ("大", 1.2)], id: \.0) { name, scale in
+                    Button {
+                        store.settings.cardScale = scale; store.saveSettings()
+                    } label: {
+                        Label(name, systemImage: store.settings.cardScale == scale
+                              ? "checkmark" : "rectangle.expand.vertical")
+                    }
+                }
+            } label: { Label("卡片大小", systemImage: "arrow.up.left.and.arrow.down.right") }
+            Button {
+                store.settings.showPercent.toggle(); store.saveSettings()
+            } label: {
+                Label("显示阅读百分比",
+                      systemImage: store.settings.showPercent ? "checkmark" : "percent")
+            }
+            Menu {
+                Button {
+                    store.settings.sortRecent = true; store.saveSettings()
+                } label: {
+                    Label("最近阅读", systemImage: store.settings.sortRecent
+                          ? "checkmark" : "clock")
+                }
+                Button {
+                    store.settings.sortRecent = false; store.saveSettings()
+                } label: {
+                    Label("加入时间", systemImage: store.settings.sortRecent
+                          ? "calendar" : "checkmark")
+                }
+            } label: { Label("排序", systemImage: "arrow.up.arrow.down") }
+        } label: {
+            Image(systemName: "ellipsis.circle")
+                .font(.system(size: 20, weight: .medium))
+                .frame(width: 32, height: 42)
+        }
+        .accessibilityLabel("功能菜单")
+    }
+
+    private func importLocal(_ url: URL) {
+        let access = url.startAccessingSecurityScopedResource()
+        defer { if access { url.stopAccessingSecurityScopedResource() } }
+        let name = url.deletingPathExtension().lastPathComponent
+        let dest = FanqieStorage.dir.appendingPathComponent(
+            "local-\(name).\(url.pathExtension)")
+        do {
+            if FileManager.default.fileExists(atPath: dest.path) {
+                try FileManager.default.removeItem(at: dest)
+            }
+            try FileManager.default.copyItem(at: url, to: dest)
+            var w = Work(id: "local:" + name, kind: .novel, title: name)
+            w.author = "本地文件"
+            w.category = url.pathExtension.uppercased()
+            store.addToShelf(w)
+            importMessage = "已导入《\(name)》到书架（本地书阅读在后续版本完善）"
+        } catch {
+            importMessage = "导入失败：\(error.localizedDescription)"
+        }
+    }
+}
+
+struct HistoryView: View {
+    @ObservedObject var store = Store.shared
+    var body: some View {
+        List {
+            if store.history.isEmpty {
+                Text("暂无阅读记录").foregroundColor(.secondary)
+            }
+            ForEach(store.history) { h in
+                NavigationLink(value: h.work) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(h.work.title)
+                        if !h.chapterTitle.isEmpty {
+                            Text(h.chapterTitle)
+                                .font(.caption).foregroundColor(.secondary)
+                        }
+                    }
+                }
+            }
+            .onDelete { idx in
+                store.history.remove(atOffsets: idx)
+                store.saveHistory()
+            }
+        }
+        .navigationTitle("阅读记录")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+struct SettingsView: View {
+    @ObservedObject var store = Store.shared
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("背景") {
+                    BackgroundPickerRow(title: "书架/书城背景图", reader: false)
+                    HStack {
+                        Text("背景罩浓度")
+                        Slider(value: $store.settings.veil, in: 0...1)
+                        Text(String(format: "%.0f%%", store.settings.veil * 100))
+                            .font(.caption).foregroundColor(.secondary)
+                    }
+                    BackgroundPickerRow(title: "阅读背景图", reader: true)
+                    HStack {
+                        Text("阅读罩浓度")
+                        Slider(value: $store.settings.readerVeil, in: 0...1)
+                        Text(String(format: "%.0f%%", store.settings.readerVeil * 100))
+                            .font(.caption).foregroundColor(.secondary)
+                    }
+                }
+                Section("书架") {
+                    Toggle("图册布局", isOn: $store.settings.shelfGrid)
+                    Toggle("显示阅读百分比", isOn: $store.settings.showPercent)
+                    Toggle("按最近阅读排序", isOn: $store.settings.sortRecent)
+                }
+                Section("关于") {
+                    Text("番茄小说 1.0.0（Gnoix 插件）")
+                    Text("界面形态参考 POf-L/Fanqie-novel-Downloader（该仓库无许可证、源码未公开，本插件全部重写，未使用其代码与图标）。内容来自番茄小说公开接口，锁定章节仅试读预览；搜索/漫画/短剧接口可能被风控拦截。")
+                        .font(.footnote).foregroundColor(.secondary)
+                }
+            }
+            .navigationTitle("设置")
+            .navigationBarTitleDisplayMode(.inline)
+            .onDisappear { store.saveSettings() }
+        }
+    }
+}

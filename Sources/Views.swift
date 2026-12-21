@@ -1,0 +1,527 @@
+import SwiftUI
+import PhotosUI
+
+// MARK: 封面
+struct CoverView: View {
+    let url: String
+    var body: some View {
+        AsyncImage(url: URL(string: url)) { phase in
+            switch phase {
+            case .success(let img):
+                img.resizable().scaledToFill()
+            default:
+                ZStack {
+                    Color.secondary.opacity(0.15)
+                    Image(systemName: "book.closed")
+                        .foregroundColor(.secondary)
+                }
+            }
+        }
+        .clipped()
+    }
+}
+
+struct WorkCard: View {
+    let work: Work
+    var percent: Double?
+    var showPercent: Bool = true
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            CoverView(url: work.cover)
+                .aspectRatio(3.0 / 4.0, contentMode: .fit)
+                .cornerRadius(8)
+                .overlay(alignment: .bottomTrailing) {
+                    if showPercent, let percent, percent > 0 {
+                        Text(percent >= 0.999 ? "已读完" : "已读 \(Int(percent * 100))%")
+                            .font(.caption2)
+                            .padding(.horizontal, 6).padding(.vertical, 2)
+                            .background(Color.black.opacity(0.55), in: Capsule())
+                            .foregroundColor(.white)
+                            .padding(6)
+                    }
+                }
+                .overlay(alignment: .topLeading) {
+                    Text(work.kind.badge)
+                        .font(.caption2)
+                        .padding(.horizontal, 6).padding(.vertical, 2)
+                        .background(Color.black.opacity(0.45), in: Capsule())
+                        .foregroundColor(.white)
+                        .padding(6)
+                }
+            Text(work.title)
+                .font(.subheadline.weight(.medium))
+                .lineLimit(2)
+            if !work.author.isEmpty {
+                Text(work.author).font(.caption).foregroundColor(.secondary).lineLimit(1)
+            }
+        }
+    }
+}
+
+struct WorkRow: View {
+    let work: Work
+    var rank: Int?
+    var body: some View {
+        HStack(spacing: 12) {
+            if let rank {
+                Text("\(rank)")
+                    .font(.title3.weight(.bold))
+                    .foregroundColor(rank <= 3 ? .orange : .secondary)
+                    .frame(width: 28)
+            }
+            CoverView(url: work.cover)
+                .frame(width: 56, height: 75)
+                .cornerRadius(6)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(work.title).font(.body.weight(.medium)).lineLimit(2)
+                Text([work.author, work.category,
+                      work.score.isEmpty ? "" : "\(work.score) 分"]
+                    .filter { !$0.isEmpty }.joined(separator: " · "))
+                    .font(.caption).foregroundColor(.secondary).lineLimit(1)
+                if !work.intro.isEmpty {
+                    Text(work.intro).font(.caption).foregroundColor(.secondary).lineLimit(2)
+                }
+            }
+            Spacer()
+        }
+        .padding(.vertical, 4)
+        .contentShape(Rectangle())
+    }
+}
+
+/// 图册/列表切换的书单
+struct WorkListView: View {
+    let works: [Work]
+    @Binding var grid: Bool
+    var ranked: Bool = false
+    var body: some View {
+        if grid {
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 100), spacing: 14)],
+                      spacing: 18) {
+                ForEach(works) { w in
+                    NavigationLink(value: w) { WorkCard(work: w) }
+                        .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 16)
+        } else {
+            LazyVStack(spacing: 4) {
+                ForEach(Array(works.enumerated()), id: \.element.id) { i, w in
+                    NavigationLink(value: w) {
+                        WorkRow(work: w, rank: ranked ? i + 1 : nil)
+                    }
+                    .buttonStyle(.plain)
+                    Divider()
+                }
+            }
+            .padding(.horizontal, 16)
+        }
+    }
+}
+
+struct GridToggle: View {
+    @Binding var grid: Bool
+    var body: some View {
+        Button {
+            grid.toggle()
+        } label: {
+            Image(systemName: grid ? "list.bullet" : "square.grid.2x2")
+                .font(.system(size: 17, weight: .medium))
+                .frame(width: 36, height: 32)
+        }
+        .accessibilityLabel(grid ? "切换列表" : "切换图册")
+    }
+}
+
+struct ChipRow: View {
+    let items: [String]
+    @Binding var selected: Int
+    var body: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(Array(items.enumerated()), id: \.offset) { i, t in
+                    Button(t) { selected = i }
+                        .font(.subheadline.weight(selected == i ? .semibold : .regular))
+                        .padding(.horizontal, 14).padding(.vertical, 7)
+                        .background(selected == i ? Color.accentColor
+                                    : Color.secondary.opacity(0.15), in: Capsule())
+                        .foregroundColor(selected == i ? .white : .primary)
+                }
+            }
+            .padding(.horizontal, 16)
+        }
+    }
+}
+
+struct LoadStateView: View {
+    let message: String
+    var retry: (() -> Void)?
+    var body: some View {
+        VStack(spacing: 12) {
+            Image(systemName: "exclamationmark.triangle")
+                .font(.largeTitle).foregroundColor(.orange)
+            Text(message).multilineTextAlignment(.center)
+                .foregroundColor(.secondary).padding(.horizontal, 32)
+            if let retry {
+                Button("重试", action: retry)
+                    .buttonStyle(.borderedProminent)
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 40)
+    }
+}
+
+// MARK: 书架
+struct ShelfView: View {
+    @ObservedObject var store = Store.shared
+    @State private var filter = 0
+    @State private var organizing = false
+    @State private var selected = Set<String>()
+
+    private var items: [ShelfItem] {
+        let all = store.sortedShelf
+        switch filter {
+        case 1: return all.filter { $0.percent > 0 && $0.percent < 0.999 }
+        case 2: return all.filter { $0.percent == 0 }
+        case 3: return all.filter { $0.percent >= 0.999 }
+        case 4: return all.filter { $0.work.kind == .manga }
+        case 5: return all.filter { $0.work.kind == .drama }
+        default: return all
+        }
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                ChipRow(items: ["全部 \(store.shelf.count)",
+                                "在读 \(store.shelf.filter { $0.percent > 0 && $0.percent < 0.999 }.count)",
+                                "未读 \(store.shelf.filter { $0.percent == 0 }.count)",
+                                "已读完 \(store.shelf.filter { $0.percent >= 0.999 }.count)",
+                                "漫画", "短剧"],
+                        selected: $filter)
+                if items.isEmpty {
+                    VStack(spacing: 10) {
+                        Image(systemName: "books.vertical")
+                            .font(.largeTitle).foregroundColor(.secondary)
+                        Text("书架为空，去书城找书加入书架")
+                            .foregroundColor(.secondary)
+                    }
+                    .frame(maxWidth: .infinity).padding(.vertical, 60)
+                } else if store.settings.shelfGrid {
+                    LazyVGrid(columns: [GridItem(.adaptive(
+                        minimum: 100 * store.settings.cardScale), spacing: 14)],
+                              spacing: 18) {
+                        ForEach(items) { item in
+                            shelfCell(item)
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                } else {
+                    LazyVStack(spacing: 4) {
+                        ForEach(items) { item in
+                            shelfCell(item)
+                            Divider()
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                }
+            }
+            .padding(.top, 8)
+            .padding(.bottom, 24)
+        }
+        .toolbar {
+            if organizing {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button("删除所选", role: .destructive) {
+                        store.removeFromShelf(selected)
+                        selected = []
+                        organizing = false
+                    }
+                    .disabled(selected.isEmpty)
+                }
+                ToolbarItem(placement: .navigationBarLeading) {
+                    Button("完成") { organizing = false; selected = [] }
+                }
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(
+            for: .fanqieOrganizeShelf)) { _ in
+            organizing = true
+        }
+    }
+
+    @ViewBuilder
+    private func shelfCell(_ item: ShelfItem) -> some View {
+        if organizing {
+            Button {
+                if selected.contains(item.id) { selected.remove(item.id) }
+                else { selected.insert(item.id) }
+            } label: {
+                ZStack(alignment: .topTrailing) {
+                    if store.settings.shelfGrid {
+                        WorkCard(work: item.work, percent: item.percent,
+                                 showPercent: store.settings.showPercent)
+                    } else {
+                        WorkRow(work: item.work)
+                    }
+                    Image(systemName: selected.contains(item.id)
+                          ? "checkmark.circle.fill" : "circle")
+                        .foregroundColor(selected.contains(item.id) ? .accentColor : .secondary)
+                        .background(Circle().fill(Color.white))
+                        .padding(4)
+                }
+            }
+            .buttonStyle(.plain)
+        } else {
+            NavigationLink(value: item.work) {
+                if store.settings.shelfGrid {
+                    WorkCard(work: item.work, percent: item.percent,
+                             showPercent: store.settings.showPercent)
+                } else {
+                    WorkRow(work: item.work)
+                }
+            }
+            .buttonStyle(.plain)
+            .contextMenu {
+                Button("移出书架", role: .destructive) {
+                    store.removeFromShelf([item.id])
+                }
+            }
+        }
+    }
+}
+
+extension Notification.Name {
+    static let fanqieOrganizeShelf = Notification.Name("fanqieOrganizeShelf")
+}
+
+// MARK: 搜索（只搜小说，含热搜榜）
+struct SearchView: View {
+    @State private var keyword = ""
+    @State private var authorMode = false
+    @State private var results: [Work] = []
+    @State private var hot: [(word: String, heat: String)] = []
+    @State private var loading = false
+    @State private var error: String?
+    @State private var searched = false
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                HStack(spacing: 10) {
+                    HStack {
+                        Image(systemName: "magnifyingglass").foregroundColor(.secondary)
+                        TextField(authorMode ? "输入作者名" : "输入书名", text: $keyword)
+                            .submitLabel(.search)
+                            .onSubmit { Task { await search() } }
+                        if !keyword.isEmpty {
+                            Button { keyword = "" } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .foregroundColor(.secondary)
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 12).padding(.vertical, 10)
+                    .background(Color.secondary.opacity(0.12), in: Capsule())
+                    Button("搜索") { Task { await search() } }
+                        .buttonStyle(.borderedProminent)
+                }
+                .padding(.horizontal, 16)
+
+                Picker("", selection: $authorMode) {
+                    Text("搜书").tag(false)
+                    Text("搜作者").tag(true)
+                }
+                .pickerStyle(.segmented)
+                .padding(.horizontal, 16)
+
+                if loading {
+                    ProgressView().frame(maxWidth: .infinity).padding(.vertical, 40)
+                } else if let error {
+                    LoadStateView(message: error) { Task { await search() } }
+                } else if searched {
+                    if results.isEmpty {
+                        LoadStateView(message: "没有搜到，换个关键词试试")
+                    } else {
+                        LazyVStack(spacing: 4) {
+                            ForEach(results) { w in
+                                NavigationLink(value: w) { WorkRow(work: w) }
+                                    .buttonStyle(.plain)
+                                Divider()
+                            }
+                        }
+                        .padding(.horizontal, 16)
+                    }
+                } else {
+                    Text("热搜榜").font(.title3.weight(.bold))
+                        .padding(.horizontal, 16)
+                    LazyVStack(spacing: 0) {
+                        ForEach(Array(hot.enumerated()), id: \.offset) { i, h in
+                            Button {
+                                keyword = h.word
+                                Task { await search() }
+                            } label: {
+                                HStack {
+                                    Text("\(i + 1)")
+                                        .font(.body.weight(.bold))
+                                        .foregroundColor(i < 3 ? .orange : .secondary)
+                                        .frame(width: 30, alignment: .leading)
+                                    Text(h.word).foregroundColor(.primary)
+                                    Spacer()
+                                    Text(h.heat).font(.caption)
+                                        .foregroundColor(.secondary)
+                                }
+                                .padding(.vertical, 10)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            Divider()
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                }
+            }
+            .padding(.top, 12)
+        }
+        .navigationTitle("搜索小说")
+        .navigationBarTitleDisplayMode(.inline)
+        .task { if hot.isEmpty { hot = await API.hotSearch() } }
+    }
+
+    private func search() async {
+        let kw = keyword.trimmingCharacters(in: .whitespaces)
+        guard !kw.isEmpty else { return }
+        loading = true; error = nil; searched = true
+        do {
+            results = try await API.searchNovel(kw, authorMode: authorMode)
+        } catch {
+            self.error = error.localizedDescription
+            results = []
+        }
+        loading = false
+    }
+}
+
+// MARK: 详情
+struct DetailView: View {
+    @State var work: Work
+    @ObservedObject var store = Store.shared
+    @State private var chapters: [Chapter] = []
+    @State private var loading = true
+    @State private var error: String?
+    @State private var reading: Chapter?
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                HStack(alignment: .top, spacing: 14) {
+                    CoverView(url: work.cover)
+                        .frame(width: 104, height: 139)
+                        .cornerRadius(8)
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(work.title).font(.title3.weight(.bold))
+                        if !work.author.isEmpty {
+                            Text(work.author).foregroundColor(.secondary)
+                        }
+                        Text([work.category,
+                              work.score.isEmpty ? "" : "\(work.score) 分",
+                              work.finished ? "已完结" : "连载中",
+                              work.wordCount > 0 ? "\(work.wordCount / 10000)万字" : ""]
+                            .filter { !$0.isEmpty }.joined(separator: " · "))
+                            .font(.caption).foregroundColor(.secondary)
+                        if !chapters.isEmpty {
+                            Text(work.kind == .drama ? "共 \(chapters.count) 集"
+                                 : "共 \(chapters.count) 章")
+                                .font(.caption).foregroundColor(.secondary)
+                        }
+                    }
+                    Spacer()
+                }
+                HStack(spacing: 12) {
+                    Button {
+                        if let p = store.progress(for: work),
+                           let ch = chapters.first(where: { $0.id == p.chapterId }) {
+                            reading = ch
+                        } else {
+                            reading = chapters.first
+                        }
+                    } label: {
+                        Label(work.kind == .drama ? "开始播放" : "开始阅读",
+                              systemImage: work.kind == .drama ? "play.fill" : "book.fill")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(chapters.isEmpty)
+                    Button {
+                        if store.isOnShelf(work) {
+                            store.removeFromShelf([work.kind.rawValue + ":" + work.id])
+                        } else {
+                            store.addToShelf(work)
+                        }
+                    } label: {
+                        Label(store.isOnShelf(work) ? "已在书架" : "加入书架",
+                              systemImage: store.isOnShelf(work) ? "checkmark" : "plus")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+                }
+                if !work.intro.isEmpty {
+                    Text(work.intro).font(.body).foregroundColor(.primary)
+                }
+                Text(work.kind == .drama ? "选集" : "目录")
+                    .font(.headline)
+                if loading {
+                    ProgressView().frame(maxWidth: .infinity).padding(.vertical, 30)
+                } else if let error {
+                    LoadStateView(message: error) { Task { await load() } }
+                } else {
+                    LazyVStack(spacing: 0) {
+                        ForEach(chapters) { ch in
+                            Button { reading = ch } label: {
+                                HStack {
+                                    Text(ch.title).lineLimit(1)
+                                        .foregroundColor(.primary)
+                                    Spacer()
+                                    if ch.locked {
+                                        Image(systemName: "lock.fill")
+                                            .font(.caption).foregroundColor(.secondary)
+                                    }
+                                }
+                                .padding(.vertical, 10)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            Divider()
+                        }
+                    }
+                }
+            }
+            .padding(16)
+        }
+        .navigationTitle(work.title)
+        .navigationBarTitleDisplayMode(.inline)
+        .fullScreenCover(item: $reading) { ch in
+            ReaderView(work: work, chapters: chapters, start: ch)
+        }
+        .task { await load() }
+    }
+
+    private func load() async {
+        loading = true; error = nil
+        do {
+            if work.kind == .novel {
+                if let detail = try? await API.novelDetail(work.id) {
+                    work = detail
+                }
+                chapters = try await API.novelChapters(work.id)
+            } else {
+                chapters = try await API.appDirectory(bookId: work.id, kind: work.kind)
+            }
+        } catch {
+            self.error = error.localizedDescription
+        }
+        loading = false
+    }
+}
