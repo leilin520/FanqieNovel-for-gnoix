@@ -98,6 +98,39 @@ enum API {
         w.intro = PUA.decode(str(d, ["abstract", "intro", "description", "desc",
                                      "series_intro"]))
         w.category = PUA.decode(str(d, ["category", "category_name"]))
+        if w.category.isEmpty {
+            // 标签可能是数组（tags/category_list），拼成逗号串
+            for k in ["tags", "tag_list", "category_list", "labels"] {
+                if let arr = d[k] as? [String], !arr.isEmpty {
+                    w.category = PUA.decode(arr.joined(separator: ","))
+                    break
+                }
+                if let arr = d[k] as? [[String: Any]], !arr.isEmpty {
+                    let names = arr.map {
+                        str($0, ["name", "tag_name", "label"])
+                    }.filter { !$0.isEmpty }
+                    if !names.isEmpty {
+                        w.category = PUA.decode(
+                            names.joined(separator: ","))
+                        break
+                    }
+                }
+            }
+        }
+        // 完结状态 / 热度（短剧详情状态行、热度行靠这两个字段，
+        // 之前 work() 从不赋值，状态永远「连载中」、热度永不显示）
+        let statusText = str(d, ["status", "creation_status_text",
+                                 "series_status", "update_status"])
+        if statusText.contains("完结") || statusText.contains("完本") {
+            w.finished = true
+        }
+        if let n = d["creationStatus"] as? NSNumber, n.intValue == 0 {
+            w.finished = true
+        }
+        if let b = d["is_finished"] as? Bool, b { w.finished = true }
+        if let b = d["finished"] as? Bool, b { w.finished = true }
+        w.extra = str(d, ["heat", "hot_value", "play_count_text",
+                          "view_count_text", "popularity"])
         let score = str(d, ["score", "rating", "book_score"])
         if !score.isEmpty, score != "0" { w.score = score }
         w.lastChapter = PUA.decode(str(d, ["lastChapterTitle", "last_chapter_title"]))
@@ -838,6 +871,9 @@ enum API {
         let raw = cd["content"] as? String ?? ""
         guard !raw.isEmpty else { throw Err.parse }
         let text = cleanChapterText(raw)
+        // 清洗后整章为空（纯样式/图片章）不能返回空文本让
+        // 阅读页空白无重试，抛错走错误页重试
+        guard !text.isEmpty else { throw Err.parse }
         return (PUA.decode(str(cd, ["title"])), text,
                 (cd["isChapterLock"] as? Bool) ?? false)
     }
@@ -931,7 +967,7 @@ enum API {
         while let open = text[searchFrom...].firstIndex(of: "{") {
             // 选择器 = 上一个 } 或换行之后、{ 之前的文本
             let head = text[..<open]
-            let cut = max(head.lastIndex(of: "}"), head.lastIndex(of: "\n"))
+            let cut = [head.lastIndex(of: "}"), head.lastIndex(of: "\n")].compactMap { $0 }.max()
             let selStart = cut.map { text.index(after: $0) } ?? text.startIndex
             let selector = String(text[selStart..<open])
                 .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -947,7 +983,12 @@ enum API {
                 }
                 idx = text.index(after: idx)
             }
-            guard let close else { return nil }
+            guard let close else {
+                // 花括号不配平（正文里的 {）：跳过这个继续找，
+                // 不能停扫让后面的真 CSS 残留
+                searchFrom = text.index(after: open)
+                continue
+            }
             let block = String(text[text.index(after: open)..<close])
             if isCSSSelector(selector) && isCSSBlock(block) {
                 return selStart..<text.index(after: close)
@@ -966,6 +1007,9 @@ enum API {
 
     private static func isCSSSelector(_ s: String) -> Bool {
         guard !s.isEmpty, s.count <= 160 else { return false }
+        // 含中文的不是番茄 xhtml 的 CSS 选择器（正文如
+        // 「#系统提示 { HP: 100; }」不能整块误删）
+        if s.contains(where: { isCJK($0) }) { return false }
         if s.hasPrefix(".") || s.hasPrefix("#") || s.hasPrefix("@") {
             return true
         }
@@ -990,17 +1034,33 @@ enum API {
         return decl != nil
     }
 
-    /// 单行 CSS 残留：声明行 / 孤立花括号 / 选择器行
+    /// 单行 CSS 残留：声明行 / 孤立花括号 / 选择器行。
+    /// 收紧匹配避免误删正文：「...」省略号段、「#1」排名、
+    /// 「HP: 100;」系统面板行都不是 CSS
     private static func isCSSLine(_ line: String) -> Bool {
         if line == "}" || line == "{" { return true }
-        if line.range(of: "^[a-zA-Z-]+\\s*:\\s*[^;]+;$",
-                      options: .regularExpression) != nil,
-           !line.contains(where: { isCJK($0) }) {
+        if line.contains(where: { isCJK($0) }) { return false }
+        // 声明行：属性名是已知 CSS 属性形态（小写连字符词）
+        // 且值里带 CSS 单位/函数/颜色等特征
+        if line.range(
+            of: "^[a-z][a-z-]*\\s*:\\s*[^;]*(px|em|rem|%|#|rgb|url\\(|!important)[^;]*;$",
+            options: .regularExpression) != nil {
             return true
         }
-        if (line.hasPrefix(".") || line.hasPrefix("#")
-            || line.hasPrefix("@")),
-           !line.contains(where: { isCJK($0) }) {
+        if line.range(
+            of: "^(color|background|background-color|font|font-size|font-family|font-weight|font-style|line-height|text-align|text-indent|margin|margin-top|margin-bottom|margin-left|margin-right|padding|padding-top|padding-bottom|padding-left|padding-right|width|height|max-width|min-height|display|position|top|left|right|bottom|border|opacity|overflow|white-space|word-break|letter-spacing|vertical-align|float|clear|z-index|content|cursor|visibility)\\s*:\\s*[^;]+;$",
+            options: .regularExpression) != nil {
+            return true
+        }
+        // 选择器行：.类名 / #id / @media 等，后跟标识符字符，
+        // 且整行像选择器（无句末标点、无空格分句）
+        if line.range(
+            of: "^[.#][A-Za-z_-][A-Za-z0-9_-]*(\\s*[>+~]\\s*[.#]?[A-Za-z_-][A-Za-z0-9_-]*)*\\s*\\{?$",
+            options: .regularExpression) != nil {
+            return true
+        }
+        if line.range(of: "^@(media|font-face|keyframes|import|charset)\\b",
+                      options: .regularExpression) != nil {
             return true
         }
         return false
@@ -1046,6 +1106,14 @@ enum API {
     }
 
     static func dramaEpisodes(seriesId: String) async throws -> [Chapter] {
+        try await dramaDetail(seriesId: seriesId).chapters
+    }
+
+    /// 短剧详情：分集 + detail 本体归一的 Work（简介/标签/
+    /// 状态/热度回填详情页；detail 缺 id/title 时 work 为 nil，
+    /// 界面只用列表带入的字段）
+    static func dramaDetail(seriesId: String) async throws
+        -> (chapters: [Chapter], work: Work?) {
         let value = try await FanqieCore.shared.call(
             "detail", ["id": seriesId])
         guard let root = value as? [String: Any],
@@ -1063,7 +1131,20 @@ enum API {
                                index: out.count))
         }
         if out.isEmpty { throw Err.emptyResult }
-        return out
+        var detailWork = work(detail, kind: .drama)
+        if detailWork == nil {
+            // detail 本体可能不带 id/title，借 seriesId 拼一个
+            // 只取展示字段
+            var merged = detail
+            if str(merged, ["series_id", "id"]).isEmpty {
+                merged["series_id"] = seriesId
+            }
+            if str(merged, ["title", "series_title", "name"]).isEmpty {
+                merged["title"] = "短剧"
+            }
+            detailWork = work(merged, kind: .drama)
+        }
+        return (out, detailWork)
     }
 
     /// 漫画一页：图片 URL（可多个候选）+ AES-GCM 解密密钥。

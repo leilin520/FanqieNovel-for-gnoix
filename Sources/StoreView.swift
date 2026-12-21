@@ -123,6 +123,9 @@ struct CategorySheet: View {
     let title: String
     let groups: [TagGroup]
     let selected: String
+    /// 选中项所在一级下标：同名标签（如漫画三组「全部」、
+    /// 短剧主题/角色都有「反转」）只高亮当前一级那一个
+    var selectedGroup: Int = 0
     let onPick: (Int, String) -> Void
     @Environment(\.dismiss) private var dismiss
 
@@ -146,17 +149,17 @@ struct CategorySheet: View {
                                         Text(tag)
                                             .font(.system(
                                                 size: 14,
-                                                weight: selected == tag
+                                                weight: selected == tag && selectedGroup == gi
                                                     ? .semibold : .regular))
                                             .foregroundColor(
-                                                selected == tag
+                                                selected == tag && selectedGroup == gi
                                                     ? .orange : .primary)
                                             .lineLimit(1)
                                             .minimumScaleFactor(0.75)
                                             .frame(maxWidth: .infinity)
                                             .padding(.vertical, 11)
                                             .background(
-                                                selected == tag
+                                                selected == tag && selectedGroup == gi
                                                     ? Color.orange.opacity(0.14)
                                                     : Color.secondary
                                                         .opacity(0.12),
@@ -253,6 +256,9 @@ struct CategoryStoreView: View {
     @State private var categories: [API.Category] = []
     @State private var showGroupSheet = false
     @State private var showTagSheet = false
+    // 请求序号：连点标签/搜索时慢请求后完成不得覆盖新选择
+    @State private var loadSeq = 0
+    @FocusState private var searchFocused: Bool
 
     private var groups: [TagGroup] { CategoryTags.groups(for: kind) }
     private var group: TagGroup {
@@ -287,13 +293,21 @@ struct CategoryStoreView: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel("当前\(kind.title)，点按切换")
 
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        ForEach(Array(groups.enumerated()),
-                                id: \.offset) { i, g in
-                            capsule(g.name, active: groupIndex == i) {
-                                pickGroup(i)
+                ScrollViewReader { proxy in
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(Array(groups.enumerated()),
+                                    id: \.offset) { i, g in
+                                capsule(g.name, active: groupIndex == i) {
+                                    pickGroup(i)
+                                }
+                                .id("group-\(i)")
                             }
+                        }
+                    }
+                    .onChange(of: groupIndex) { i in
+                        withAnimation {
+                            proxy.scrollTo("group-\(i)", anchor: .center)
                         }
                     }
                 }
@@ -309,6 +323,7 @@ struct CategoryStoreView: View {
                         .foregroundColor(.secondary)
                     TextField("搜索\(kind.title)", text: $keyword)
                         .submitLabel(.search)
+                        .focused($searchFocused)
                         .onSubmit { Task { await search() } }
                     if !keyword.isEmpty {
                         Button { keyword = "" } label: {
@@ -328,13 +343,27 @@ struct CategoryStoreView: View {
 
             // 第三行：二级分类 + 最右分类按钮
             HStack(spacing: 8) {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        ForEach(group.tags, id: \.self) { tag in
-                            capsule(tag, active: effectiveTag == tag
-                                    && !searching) {
-                                pickTag(tag)
+                ScrollViewReader { proxy in
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(group.tags, id: \.self) { tag in
+                                capsule(tag, active: effectiveTag == tag
+                                        && !searching) {
+                                    pickTag(tag)
+                                }
+                                .id("tag-\(tag)")
                             }
+                        }
+                    }
+                    .onChange(of: effectiveTag) { tag in
+                        withAnimation {
+                            proxy.scrollTo("tag-\(tag)", anchor: .center)
+                        }
+                    }
+                    .onChange(of: groupIndex) { _ in
+                        withAnimation {
+                            proxy.scrollTo("tag-\(effectiveTag)",
+                                           anchor: .center)
                         }
                     }
                 }
@@ -397,7 +426,8 @@ struct CategoryStoreView: View {
         .sheet(isPresented: $showTagSheet) {
             CategorySheet(title: "\(kind.title)分类",
                           groups: groups,
-                          selected: effectiveTag) { gi, tag in
+                          selected: effectiveTag,
+                          selectedGroup: groupIndex) { gi, tag in
                 groupIndex = gi
                 pickTag(tag)
             }
@@ -421,6 +451,7 @@ struct CategoryStoreView: View {
     }
 
     private func pickGroup(_ i: Int) {
+        searchFocused = false
         groupIndex = i
         selectedTag = groups[i].tags.first
         searching = false
@@ -429,6 +460,7 @@ struct CategoryStoreView: View {
     }
 
     private func pickTag(_ tag: String) {
+        searchFocused = false
         selectedTag = tag
         searching = false
         keyword = ""
@@ -440,42 +472,55 @@ struct CategoryStoreView: View {
     }
 
     private func load() async {
+        loadSeq += 1
+        let seq = loadSeq
         loading = true; error = nil
         do {
+            let list: [Work]
             switch kind {
             case .novel:
-                works = try await novelTagWorks(effectiveQuery)
+                list = try await novelTagWorks(effectiveQuery)
             case .manga:
-                works = try await API.searchManga(effectiveQuery)
+                list = try await API.searchManga(effectiveQuery)
             case .drama:
-                works = try await API.searchDrama(effectiveQuery)
+                list = try await API.searchDrama(effectiveQuery)
             }
+            guard seq == loadSeq else { return }
+            works = list
         } catch {
+            guard seq == loadSeq else { return }
             self.error = error.localizedDescription
             works = []
         }
-        loading = false
+        if seq == loadSeq { loading = false }
     }
 
     private func search() async {
         let kw = keyword.trimmingCharacters(in: .whitespaces)
         guard !kw.isEmpty else { return }
+        searchFocused = false
+        loadSeq += 1
+        let seq = loadSeq
         searching = true
         loading = true; error = nil
         do {
+            let list: [Work]
             switch kind {
             case .novel:
-                works = try await API.searchNovel(kw, authorMode: false)
+                list = try await API.searchNovel(kw, authorMode: false)
             case .manga:
-                works = try await API.searchManga(kw)
+                list = try await API.searchManga(kw)
             case .drama:
-                works = try await API.searchDrama(kw)
+                list = try await API.searchDrama(kw)
             }
+            guard seq == loadSeq else { return }
+            works = list
         } catch {
+            guard seq == loadSeq else { return }
             self.error = error.localizedDescription
             works = []
         }
-        loading = false
+        if seq == loadSeq { loading = false }
     }
 
     /// 小说点标签：先按标签名匹配分类榜（男/女频都试，男频

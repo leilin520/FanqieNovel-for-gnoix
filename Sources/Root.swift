@@ -99,6 +99,9 @@ struct RootView: View {
     // top inset 没收回，分类上方留大块空白，退出再进才消失。
     // 出现后下一帧重建内容区一次，强制按隐藏导航栏重新布局。
     @State private var layoutTick = 0
+    // 首次切到书城时再重建一次：进插件时重建的只是书架，
+    // 若空白源于书城首次布局，那次重建打不中
+    @State private var storeLayoutTick = 0
 
     var body: some View {
         VStack(spacing: 0) {
@@ -117,12 +120,17 @@ struct RootView: View {
                 }
                 .toolbar(.hidden, for: .navigationBar)
                 .navigationBarHidden(true)
-                .id(layoutTick)
+                .id("\(layoutTick)-\(storeLayoutTick)")
             }
         }
         .onAppear {
             if layoutTick == 0 {
                 DispatchQueue.main.async { layoutTick = 1 }
+            }
+        }
+        .onChange(of: selection) { sel in
+            if sel == 1, storeLayoutTick == 0 {
+                DispatchQueue.main.async { storeLayoutTick = 1 }
             }
         }
         .background {

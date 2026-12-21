@@ -55,6 +55,8 @@ struct ReaderView: View {
     @State private var hideTask: Task<Void, Never>?
     @State private var showSettings = false
     @State private var showToc = false
+    // 分页模式进上一章落到末页（进下一章/目录选章落第一页）
+    @State private var startAtLastPage = false
 
     init(work: Work, chapters: [Chapter], start: Chapter) {
         self.work = work
@@ -79,6 +81,7 @@ struct ReaderView: View {
                                 total: chapters.count,
                                 statusBarVisible: statusBarVisible,
                                 chromeVisible: showChrome,
+                                startAtLastPage: startAtLastPage,
                                 onPrevChapter: { step(-1) },
                                 onNextChapter: { step(1) },
                                 onToggleChrome: {
@@ -121,6 +124,7 @@ struct ReaderView: View {
             NavigationStack {
                 List(chapters) { ch in
                     Button {
+                        startAtLastPage = false
                         current = ch
                         showToc = false
                     } label: {
@@ -232,6 +236,7 @@ struct ReaderView: View {
     private func step(_ d: Int) {
         let i = current.index + d
         guard chapters.indices.contains(i) else { return }
+        startAtLastPage = d < 0
         current = chapters[i]
     }
 }
@@ -243,6 +248,7 @@ struct NovelReader: View {
     let total: Int
     let statusBarVisible: Bool
     var chromeVisible: Bool = true
+    var startAtLastPage: Bool = false
     var onPrevChapter: () -> Void = {}
     var onNextChapter: () -> Void = {}
     var onToggleChrome: () -> Void = {}
@@ -251,6 +257,11 @@ struct NovelReader: View {
     @State private var pageIndex = 0
     @State private var dragX: CGFloat = 0
     @State private var pageSize: CGSize = .zero
+    // 落末页已应用的章节 id（分页尺寸确定后应用一次）
+    @State private var appliedLastFor: String?
+    // 模式切换时待恢复的章节进度（滚动↔分页保留位置）
+    @State private var pendingFraction: Double?
+    @State private var lastPageMode = 0
     @State private var text = ""
     @State private var title = ""
     @State private var locked = false
@@ -346,9 +357,13 @@ struct NovelReader: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         // 上下栏隐藏时忽略上下安全区：页眉上边距/页脚下边距为 0
         // 就真正抵拢屏幕上下边，不被状态栏/Home 条安全区顶开；
-        // 上下栏显示时不忽略，页眉页脚紧贴上下栏
+        // 上下栏显示时不忽略，页眉页脚紧贴上下栏。
+        // 例外：系统状态栏常显时顶部不忽略，否则页眉边距 0
+        // 会压到状态栏/灵动岛上（此时 0 = 抵拢状态栏下沿）
         .ignoresSafeArea(.container,
-                         edges: chromeVisible ? [] : [.top, .bottom])
+                         edges: chromeVisible ? []
+                             : (statusBarVisible ? [.bottom]
+                                : [.top, .bottom]))
         .foregroundColor(textColor)
         .background {
             // 无背景图时底色铺满（含安全区）；有背景图时透明，露出 ReaderView 的 backdrop
@@ -359,20 +374,36 @@ struct NovelReader: View {
         }
         .task(id: chapter.id) { await load() }
         .onChange(of: rs) { _ in reprocess() }
+        .onChange(of: rs.pageModeIndex) { mode in
+            // 滚动↔分页切换保留阅读位置：记下当前章节进度，
+            // 新模式就绪后按进度换算页码/滚动位置
+            if (lastPageMode == 0) != (mode == 0) {
+                pendingFraction = chapterFraction
+            }
+            lastPageMode = mode
+        }
+        .onAppear { lastPageMode = rs.pageModeIndex }
         .onAppear { UIDevice.current.isBatteryMonitoringEnabled = true }
     }
 
     @ViewBuilder
     private var content: some View {
         if loading {
+            // 加载中也要能点出上下栏（分页模式父层点按被
+            // early-return 挡住，这里不接就是死路）
             ProgressView()
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .contentShape(Rectangle())
+                .onTapGesture { onToggleChrome() }
         } else if let error {
             LoadStateView(message: error) { Task { await load() } }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .contentShape(Rectangle())
+                .onTapGesture { onToggleChrome() }
         } else if rs.pageModeIndex != 0 {
             pagedContent
         } else {
+            ScrollViewReader { scrollProxy in
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
                     // 章前距 + 上边距
@@ -413,6 +444,7 @@ struct NovelReader: View {
                                 }
                             }
                         }
+                        .id(idx)
                     }
                     if locked {
                         Text("本章全文暂时没取到，先显示试读预览，稍后重试可读全文。")
@@ -453,6 +485,22 @@ struct NovelReader: View {
                 }
             }
             .id(chapter.id)
+            .onAppear {
+                // 分页切回滚动：按切换前章节进度恢复滚动位置
+                if let f = pendingFraction, f > 0.01,
+                   !paras.isEmpty {
+                    pendingFraction = nil
+                    let idx = clamped(
+                        Int((f * Double(paras.count - 1)).rounded()),
+                        0, paras.count - 1)
+                    DispatchQueue.main.async {
+                        scrollProxy.scrollTo(idx, anchor: .top)
+                    }
+                } else {
+                    pendingFraction = nil
+                }
+            }
+            }
         }
     }
 
@@ -467,9 +515,15 @@ struct NovelReader: View {
         let textWidth = max(60, pageSize.width - rs.marginLeft - rs.marginRight)
         let charsPerLine = max(8, Int(textWidth
                                       / max(8, rs.fontSize + rs.charSpacing)))
-        let lineHeight = rs.fontSize * 1.25 + effectiveLineSpacing
-        let capacity = max(5, Int((pageSize.height - rs.marginTop
-                                   - rs.marginBottom) / lineHeight))
+        // 行高估算宁可保守（页末留白）不可冒进（末行被裁且
+        // 跳过看不到）：中文字体实际行高约 1.3 倍字号
+        let lineHeight = rs.fontSize * 1.32 + effectiveLineSpacing
+        // 每页顶部固定占 chapterTop + marginTop（pageView 的
+        // 章前距），容量必须扣掉；锁定提示在末页占约 2 行
+        var capacity = max(3, Int((pageSize.height - rs.chapterTop
+                                   - rs.marginTop - rs.marginBottom)
+                                  / lineHeight))
+        if locked { capacity = max(3, capacity - 2) }
         func lines(of para: String) -> Int {
             max(1, Int(ceil(Double(para.count + Int(rs.indentChars))
                             / Double(charsPerLine))))
@@ -485,10 +539,13 @@ struct NovelReader: View {
             let para = queue.removeFirst()
             let need = lines(of: para)
                 + Int(ceil(rs.paragraphSpacing / lineHeight))
-            if used + need <= capacity || page.isEmpty && need <= capacity {
+            if used + need <= capacity {
                 page.append(para)
                 used += need
-            } else if need > capacity {
+            } else if need > capacity - used {
+                // 本页剩余装不下整段（包括第一页标题占行后
+                // 装不下）：切分填满本页，余下进下一页，
+                // 不能整段硬塞导致底部文字被裁
                 // 长段切分：本页剩余行数能装多少切多少
                 let remain = max(1, capacity - used)
                 let take = max(charsPerLine,
@@ -516,36 +573,56 @@ struct NovelReader: View {
     private var pagedContent: some View {
         let pages = paginate()
         let mode = clamped(rs.pageModeIndex, 1, 5)
+        // 页数变少（调大字号/隐藏上下栏/旋转）时 pageIndex
+        // 可能暂时越界，onChange 钳制在渲染之后才跑，渲染
+        // 必须全程用 safeIndex，否则相邻页下标越界崩溃
+        let safeIndex = clamped(pageIndex, 0, pages.count - 1)
         GeometryReader { geo in
             ZStack {
                 // 覆盖/仿真：目标页垫在下面
                 if mode == 2 || mode == 4 {
-                    if dragX < 0, pageIndex + 1 < pages.count {
-                        pageView(pages[pageIndex + 1],
-                                 isFirst: false)
-                    } else if dragX > 0, pageIndex > 0 {
-                        pageView(pages[pageIndex - 1],
-                                 isFirst: pageIndex - 1 == 0)
+                    if dragX < 0, safeIndex + 1 < pages.count {
+                        pageView(pages[safeIndex + 1],
+                                 isFirst: false,
+                                 isLast: safeIndex + 1
+                                     == pages.count - 1)
+                            .id("page-\(safeIndex + 1)")
+                    } else if dragX > 0, safeIndex > 0 {
+                        pageView(pages[safeIndex - 1],
+                                 isFirst: safeIndex - 1 == 0,
+                                 isLast: false)
+                            .id("page-\(safeIndex - 1)")
                     }
                 }
                 // 左右/滑动：相邻页跟随拖动
                 if mode == 1 || mode == 3 {
-                    if pageIndex > 0 {
-                        pageView(pages[pageIndex - 1],
-                                 isFirst: pageIndex - 1 == 0)
+                    if safeIndex > 0 {
+                        pageView(pages[safeIndex - 1],
+                                 isFirst: safeIndex - 1 == 0,
+                                 isLast: false)
+                            .id("page-\(safeIndex - 1)")
                             .offset(x: -geo.size.width + dragX)
                     }
-                    if pageIndex + 1 < pages.count {
-                        pageView(pages[pageIndex + 1], isFirst: false)
+                    if safeIndex + 1 < pages.count {
+                        pageView(pages[safeIndex + 1],
+                                 isFirst: false,
+                                 isLast: safeIndex + 1
+                                     == pages.count - 1)
+                            .id("page-\(safeIndex + 1)")
                             .offset(x: geo.size.width + dragX)
                     }
                 }
-                pageView(pages[clamped(pageIndex, 0, pages.count - 1)],
-                         isFirst: pageIndex == 0)
+                pageView(pages[safeIndex],
+                         isFirst: safeIndex == 0,
+                         isLast: safeIndex == pages.count - 1)
+                    .id("page-\(safeIndex)")
                     .offset(x: mode == 5 ? 0 : dragX)
                     .rotation3DEffect(
                         .degrees(mode == 4
-                                 ? Double(-dragX / max(1, geo.size.width)) * 55
+                                 ? clamped(
+                                     Double(-dragX
+                                            / max(1, geo.size.width))
+                                         * 55, -70, 70)
                                  : 0),
                         axis: (x: 0, y: 1, z: 0),
                         anchor: dragX < 0 ? .leading : .trailing,
@@ -558,22 +635,64 @@ struct NovelReader: View {
             .clipped()
             .contentShape(Rectangle())
             .gesture(pageGesture(width: geo.size.width,
-                                 pageCount: pages.count))
+                                 pageCount: pages.count,
+                                 current: safeIndex))
             .onAppear {
+                // 首次出现时 pages 是用零尺寸算的（只有 1 页），
+                // 不能拿它消费落末页/进度恢复，等尺寸就绪后
+                // pages.count 变化时再应用
+                let sizeWasZero = pageSize.width <= 50
                 pageSize = geo.size
-                syncPageFraction(pages.count)
+                if !sizeWasZero {
+                    applyPendingPage(pages.count)
+                    syncPageFraction(pages.count)
+                }
             }
             .onChange(of: geo.size) { size in pageSize = size }
             .onChange(of: pages.count) { count in
-                if pageIndex >= count { pageIndex = max(0, count - 1) }
+                applyPendingPage(count)
                 syncPageFraction(count)
             }
         }
         .id(chapter.id)
     }
 
+    /// 分页就绪后应用待恢复位置：进上一章落末页优先，
+    /// 其次模式切换的进度换算，再次按旧进度锚定新页数
+    /// （改字号/隐藏上下栏重新分页不漂移）
+    private func applyPendingPage(_ count: Int) {
+        // 加载中/空段落时页数是假的（1 页），不能消费
+        // 落末页/进度恢复，等正文就绪后 count 变化再应用
+        guard count > 0, pageSize.width > 50,
+              !loading, !paras.isEmpty else { return }
+        if startAtLastPage, appliedLastFor != chapter.id {
+            appliedLastFor = chapter.id
+            pendingFraction = nil
+            pageIndex = count - 1
+            return
+        }
+        if let f = pendingFraction {
+            pendingFraction = nil
+            pageIndex = count > 1
+                ? clamped(Int((f * Double(count - 1)).rounded()),
+                          0, count - 1)
+                : 0
+            return
+        }
+        // 页数变化（改字号/行距、上下栏显隐、旋转）：按
+        // 旧章节进度锚定新页码，位置不整体漂移
+        if count > 1 {
+            pageIndex = clamped(
+                Int((chapterFraction * Double(count - 1)).rounded()),
+                0, count - 1)
+        } else {
+            pageIndex = 0
+        }
+    }
+
     private func pageView(_ pageParas: [String],
-                          isFirst: Bool) -> some View {
+                          isFirst: Bool,
+                          isLast: Bool = false) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             Color.clear.frame(height: rs.chapterTop + rs.marginTop)
             if isFirst {
@@ -598,10 +717,22 @@ struct NovelReader: View {
                           colorKey: textColorKey)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 if idx < pageParas.count - 1 {
-                    Color.clear.frame(height: rs.paragraphSpacing)
+                    if separatorCount > 0 {
+                        VStack(spacing: 3) {
+                            ForEach(0..<separatorCount, id: \.self) { _ in
+                                Rectangle()
+                                    .fill(dividerColor)
+                                    .frame(height: 0.5)
+                            }
+                        }
+                        .padding(.vertical,
+                                 max(2, rs.paragraphSpacing / 2))
+                    } else {
+                        Color.clear.frame(height: rs.paragraphSpacing)
+                    }
                 }
             }
-            if locked {
+            if locked, isLast {
                 Text("本章全文暂时没取到，先显示试读预览，稍后重试可读全文。")
                     .font(.footnote).foregroundColor(.secondary)
                     .padding(.top, 16)
@@ -613,8 +744,13 @@ struct NovelReader: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity,
                alignment: .topLeading)
         .background {
+            // 每页必须不透明：有背景图时给背景图+罩，
+            // 否则覆盖/仿真拖动时下层页文字透过上层叠印
             if store.readerBg == nil {
                 bgColors[clamped(rs.bgIndex, 0, bgColors.count - 1)]
+            } else {
+                BackgroundLayer(image: store.readerBg,
+                                veil: store.settings.readerVeil)
             }
         }
     }
@@ -627,17 +763,19 @@ struct NovelReader: View {
 
     /// 分页手势：拖动跟手翻页；轻点左/右三分之一翻页、
     /// 点中间切换上下栏。首末页再翻进上一/下一章。
-    private func pageGesture(width: CGFloat, pageCount: Int) -> some Gesture {
+    private func pageGesture(width: CGFloat, pageCount: Int,
+                             current: Int) -> some Gesture {
         DragGesture(minimumDistance: 0)
             .onChanged { value in
                 if rs.pageModeIndex == 5 { return }
                 // 首末页拖动加阻尼
                 var x = value.translation.width
-                if (pageIndex == 0 && x > 0)
-                    || (pageIndex >= pageCount - 1 && x < 0) {
+                if (current == 0 && x > 0)
+                    || (current >= pageCount - 1 && x < 0) {
                     x /= 3
                 }
-                dragX = x
+                // 钳制拖动距离，页不拖出屏外、仿真不翻过垂直面
+                dragX = clamped(x, -width * 1.05, width * 1.05)
             }
             .onEnded { value in
                 let dx = value.translation.width
@@ -647,18 +785,18 @@ struct NovelReader: View {
                     dragX = 0
                     let x = value.startLocation.x
                     if x < width / 3 {
-                        turnPage(-1, pageCount: pageCount)
+                        turnPage(-1, pageCount: pageCount, current: current)
                     } else if x > width * 2 / 3 {
-                        turnPage(1, pageCount: pageCount)
+                        turnPage(1, pageCount: pageCount, current: current)
                     } else {
                         onToggleChrome()
                     }
                     return
                 }
                 if dx < -60 || predicted < -160 {
-                    turnPage(1, pageCount: pageCount)
+                    turnPage(1, pageCount: pageCount, current: current)
                 } else if dx > 60 || predicted > 160 {
-                    turnPage(-1, pageCount: pageCount)
+                    turnPage(-1, pageCount: pageCount, current: current)
                 } else {
                     withAnimation(pageAnimation) { dragX = 0 }
                 }
@@ -674,8 +812,8 @@ struct NovelReader: View {
         }
     }
 
-    private func turnPage(_ d: Int, pageCount: Int) {
-        let target = pageIndex + d
+    private func turnPage(_ d: Int, pageCount: Int, current: Int) {
+        let target = current + d
         if target < 0 {
             dragX = 0
             onPrevChapter()
@@ -838,19 +976,23 @@ struct NovelReader: View {
     }
 
     private func load() async {
+        let chapterId = chapter.id
         loading = true; error = nil
         paras = []; displayTitle = ""; chapterFraction = 0
-        pageIndex = 0; dragX = 0
+        pageIndex = 0; dragX = 0; appliedLastFor = nil
         do {
-            let r = try await API.novelContent(itemId: chapter.id,
+            let r = try await API.novelContent(itemId: chapterId,
                                                bookId: work.id)
+            // 快速连翻章节时旧章结果不得覆盖新章
+            guard chapter.id == chapterId else { return }
             // 签名核心取到全文时 locked=false；只有回退 SSR 预览才提示
             title = r.title; text = r.text; locked = r.locked
             reprocess()
         } catch {
+            guard chapter.id == chapterId else { return }
             self.error = error.localizedDescription
         }
-        loading = false
+        if chapter.id == chapterId { loading = false }
     }
 }
 

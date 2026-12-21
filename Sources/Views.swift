@@ -469,6 +469,7 @@ struct DetailView: View {
                     .overlay(Color.black.opacity(0.45))
                     .overlay(Color.white.opacity(0.08))
                     .clipped()
+                    .ignoresSafeArea()
                 ScrollView {
                     VStack(alignment: .leading, spacing: 16) {
                         CoverView(url: work.cover)
@@ -538,10 +539,8 @@ struct DetailView: View {
                             }
                             // 标签/状态等信息：文字后半透明胶囊气泡
                             VStack(alignment: .leading, spacing: 10) {
-                                infoRow("标签", work.category
-                                    .split(separator: ",")
-                                    .map(String.init)
-                                    .filter { !$0.isEmpty })
+                                infoRow("标签", Self.tagValues(
+                                    work.category))
                                 infoRow("状态", [
                                     work.finished ? "已完结" : "连载中",
                                     chapters.isEmpty
@@ -622,6 +621,20 @@ struct DetailView: View {
             }
         }
         .toolbarColorScheme(.dark, for: .navigationBar)
+        // 毛玻璃容器固定深色：浅色模式下 material 变白透，
+        // 白字压上去看不清
+        .environment(\.colorScheme, .dark)
+    }
+
+    /// 标签串切分：逗号/顿号/斜杠/竖线/空格都算分隔符，
+    /// 去空白去重，避免整串长文本成单个超宽气泡溢出
+    static func tagValues(_ raw: String) -> [String] {
+        var seen = Set<String>()
+        return raw
+            .components(separatedBy: CharacterSet(
+                charactersIn: ",，、/|· \t"))
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty && seen.insert($0).inserted }
     }
 
     /// 信息行：左标签名 + 右半透明胶囊气泡（自动换行不溢出）
@@ -738,9 +751,21 @@ struct DetailView: View {
                 }
                 chapters = try await API.novelChapters(work.id)
             } else if work.kind == .drama {
-                // 核心 detail 分集（Chapter id=vid），播放走核心 play
-                chapters = try await API.appDirectory(bookId: work.id,
-                                                      kind: .drama)
+                // 核心 detail 分集（Chapter id=vid）+ 详情字段回填
+                // （简介/标签/状态等，列表条目没带的从 detail 补）
+                let r = try await API.dramaDetail(seriesId: work.id)
+                chapters = r.chapters
+                if let d = r.work {
+                    if work.intro.isEmpty { work.intro = d.intro }
+                    if work.category.isEmpty {
+                        work.category = d.category
+                    }
+                    if work.author.isEmpty { work.author = d.author }
+                    if work.score.isEmpty { work.score = d.score }
+                    if work.extra.isEmpty { work.extra = d.extra }
+                    if work.cover.isEmpty { work.cover = d.cover }
+                    if d.finished { work.finished = true }
+                }
             } else {
                 chapters = try await API.appDirectory(bookId: work.id, kind: work.kind)
             }
@@ -762,7 +787,10 @@ struct FlowLayout: Layout {
         var y: CGFloat = 0
         var rowHeight: CGFloat = 0
         for sub in subviews {
-            let size = sub.sizeThatFits(.unspecified)
+            let ideal = sub.sizeThatFits(.unspecified)
+            // 单个子视图超宽时限宽（内部文字截断），不溢出容器
+            let size = CGSize(width: min(ideal.width, maxWidth),
+                              height: ideal.height)
             if x > 0, x + size.width > maxWidth {
                 x = 0
                 y += rowHeight + spacing
@@ -781,7 +809,10 @@ struct FlowLayout: Layout {
         var y = bounds.minY
         var rowHeight: CGFloat = 0
         for sub in subviews {
-            let size = sub.sizeThatFits(.unspecified)
+            let ideal = sub.sizeThatFits(.unspecified)
+            let size = CGSize(
+                width: min(ideal.width, bounds.width),
+                height: ideal.height)
             if x > bounds.minX, x + size.width > bounds.maxX {
                 x = bounds.minX
                 y += rowHeight + spacing
