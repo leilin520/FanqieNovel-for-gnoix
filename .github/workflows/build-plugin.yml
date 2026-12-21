@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
@@ -73,21 +73,4 @@ jobs:
         with:
           name: fanqie.gnoixplugin
           path: fanqie.gnoixplugin.zip
-
-      - name: Publish GitHub Release
-        env:
-          GH_TOKEN: <redacted>
-        run: |
-          VERSION=$(python3 -c "import json;print(json.load(open('manifest.json'))['version'])")
-          TAG="v$VERSION"
-          NOTES="番茄小说 $VERSION（Gnoix 插件）
-
-          - fanqie.gnoixplugin.zip：在 Gnoix 插件管理里导入 zip，导入后重启 Gnoix。
-
-          界面形态参考 POf-L/Fanqie-novel-Downloader（无许可证、源码未公开），全部重写，二创非官方版。"
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" fanqie.gnoixplugin.zip --clobber
-          else
-            gh release create "$TAG" fanqie.gnoixplugin.zip --title "番茄小说 $TAG" --notes "$NOTES"
-          fi
-          gh release view "$TAG" --json url -q .url
+# lei 决定：不同步到 Release，只出 Artifacts（fanqie.gnoixplugin.zip）手动导入。
