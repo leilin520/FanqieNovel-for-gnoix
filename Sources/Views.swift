@@ -230,6 +230,12 @@ struct ShelfView: View {
             .padding(.top, 8)
             .padding(.bottom, organizing ? 96 : 24)
         }
+        // 前背景删除：不铺不透明白底，透出后面图片背景
+        .background {
+            BackgroundLayer(image: store.shelfBg,
+                            veil: store.settings.veil)
+                .ignoresSafeArea()
+        }
         // 整理控制放页内底部悬浮条：导航栏隐藏，.toolbar 会被吞
         .overlay(alignment: .bottom) {
             if organizing {
@@ -456,8 +462,8 @@ struct DetailView: View {
 
     /// 短剧详情（lei 2026-12-21 规格）：上方封面，封面下
     /// 开始播放+加入书架，下面简介，再下面标签/状态等信息，
-    /// 再下面集数；从开始播放行往下背景毛玻璃，文字后半透明
-    /// 胶囊气泡。内容宽度锁死屏宽-32，左右不溢出。
+    /// 再下面集数；无整体毛玻璃，文字后半透明胶囊气泡。
+    /// 内容宽度锁死屏宽-32，左右不溢出。
     private var dramaBody: some View {
         GeometryReader { geo in
             ZStack {
@@ -605,17 +611,12 @@ struct DetailView: View {
                                 }
                             }
                         }
-                        .padding(16)
-                        .background(.ultraThinMaterial,
-                                    in: RoundedRectangle(
-                                        cornerRadius: 20))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 20)
-                                .stroke(Color.white.opacity(0.22),
-                                        lineWidth: 0.5))
+                        // 开始播放以下整体毛玻璃已删除（lei），
+                        // 只保留简介/信息/选集各自的胶囊气泡
                     }
                     .padding(.horizontal, 16)
-                    .padding(.bottom, 24)
+                    // 底部留宿主 tab 栏高度，背景连续铺满不露白块
+                    .padding(.bottom, 110)
                     .frame(width: geo.size.width)
                 }
             }
@@ -624,6 +625,7 @@ struct DetailView: View {
         // 毛玻璃容器固定深色：浅色模式下 material 变白透，
         // 白字压上去看不清
         .environment(\.colorScheme, .dark)
+        .ignoresSafeArea(.container, edges: .bottom)
     }
 
     /// 标签串切分：逗号/顿号/斜杠/竖线/空格都算分隔符，

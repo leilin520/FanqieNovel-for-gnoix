@@ -190,10 +190,10 @@ struct CategorySheet: View {
 }
 
 /// 书城（lei 2026-12-21 规格，三版块统一）：
-/// 导航条下一行 = 小说/短剧/漫画循环切换按钮 + 一级分类胶囊
-/// （横向滚动）+ 最右分类按钮；
+/// 导航条下一行 = 小说/短剧/漫画循环切换按钮 + 二级分类胶囊
+/// （横向滚动）+ 最右分类按钮（一级分类行删除，一级切换在
+/// 分类面板里）；
 /// 下一行 = 横版搜索框（搜当前版块）；
-/// 下一行 = 当前一级对应的二级分类胶囊（横向滚动）+ 最右分类按钮；
 /// 下面 = 对应二级分类的内容。分类按钮点开底部三列面板。
 /// 图册/列表切换与刷新在导航栏（RootView）。
 struct StoreView: View {
@@ -239,8 +239,9 @@ struct StoreView: View {
     }
 }
 
-// MARK: 单版块分类页（一级行 / 搜索行 / 二级行 / 内容）
+// MARK: 单版块分类页（二级行 / 搜索行 / 内容）
 struct CategoryStoreView: View {
+    @ObservedObject var store = Store.shared
     let kind: WorkKind
     @Binding var grid: Bool
     let refreshToken: Int
@@ -254,7 +255,6 @@ struct CategoryStoreView: View {
     @State private var loading = false
     @State private var error: String?
     @State private var categories: [API.Category] = []
-    @State private var showGroupSheet = false
     @State private var showTagSheet = false
     // 请求序号：连点标签/搜索时慢请求后完成不得覆盖新选择
     @State private var loadSeq = 0
@@ -278,7 +278,8 @@ struct CategoryStoreView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            // 第一行：切换按钮 + 一级分类 + 最右分类按钮
+            // 第一行：切换按钮 + 二级分类 + 最右分类按钮
+            // （一级分类行已删除，一级切换在分类面板里）
             HStack(spacing: 8) {
                 Button(action: onSwitchKind) {
                     Text("\(kind.title) ⇄")
@@ -293,56 +294,6 @@ struct CategoryStoreView: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel("当前\(kind.title)，点按切换")
 
-                ScrollViewReader { proxy in
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
-                            ForEach(Array(groups.enumerated()),
-                                    id: \.offset) { i, g in
-                                capsule(g.name, active: groupIndex == i) {
-                                    pickGroup(i)
-                                }
-                                .id("group-\(i)")
-                            }
-                        }
-                    }
-                    .onChange(of: groupIndex) { i in
-                        withAnimation {
-                            proxy.scrollTo("group-\(i)", anchor: .center)
-                        }
-                    }
-                }
-                CategoryGridButton { showGroupSheet = true }
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 8)
-
-            // 第二行：横版搜索框
-            HStack(spacing: 10) {
-                HStack(spacing: 6) {
-                    Image(systemName: "magnifyingglass")
-                        .foregroundColor(.secondary)
-                    TextField("搜索\(kind.title)", text: $keyword)
-                        .submitLabel(.search)
-                        .focused($searchFocused)
-                        .onSubmit { Task { await search() } }
-                    if !keyword.isEmpty {
-                        Button { keyword = "" } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .foregroundColor(.secondary)
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-                .padding(.horizontal, 12).padding(.vertical, 10)
-                .background(Color.secondary.opacity(0.12), in: Capsule())
-                Button("搜索") { Task { await search() } }
-                    .buttonStyle(.borderedProminent)
-            }
-            .padding(.horizontal, 16)
-            .padding(.bottom, 8)
-
-            // 第三行：二级分类 + 最右分类按钮
-            HStack(spacing: 8) {
                 ScrollViewReader { proxy in
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 8) {
@@ -368,6 +319,31 @@ struct CategoryStoreView: View {
                     }
                 }
                 CategoryGridButton { showTagSheet = true }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
+
+            // 第二行：横版搜索框
+            HStack(spacing: 10) {
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass")
+                        .foregroundColor(.secondary)
+                    TextField("搜索\(kind.title)", text: $keyword)
+                        .submitLabel(.search)
+                        .focused($searchFocused)
+                        .onSubmit { Task { await search() } }
+                    if !keyword.isEmpty {
+                        Button { keyword = "" } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundColor(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 12).padding(.vertical, 10)
+                .background(Color.secondary.opacity(0.12), in: Capsule())
+                Button("搜索") { Task { await search() } }
+                    .buttonStyle(.borderedProminent)
             }
             .padding(.horizontal, 16)
             .padding(.bottom, 8)
@@ -404,6 +380,12 @@ struct CategoryStoreView: View {
             }
             .refreshable { await reload() }
         }
+        // 前背景删除：不铺不透明白底，透出后面图片背景
+        .background {
+            BackgroundLayer(image: store.shelfBg,
+                            veil: store.settings.veil)
+                .ignoresSafeArea()
+        }
         .task { if works.isEmpty { await load() } }
         .onChange(of: keyword) { value in
             if value.isEmpty && searching {
@@ -412,17 +394,6 @@ struct CategoryStoreView: View {
             }
         }
         .onChange(of: refreshToken) { _ in Task { await reload() } }
-        .sheet(isPresented: $showGroupSheet) {
-            CategorySheet(
-                title: "\(kind.title)分类",
-                groups: [TagGroup(name: "",
-                                  tags: groups.map(\.name))],
-                selected: group.name) { _, name in
-                if let i = groups.firstIndex(where: { $0.name == name }) {
-                    pickGroup(i)
-                }
-            }
-        }
         .sheet(isPresented: $showTagSheet) {
             CategorySheet(title: "\(kind.title)分类",
                           groups: groups,
@@ -448,15 +419,6 @@ struct CategoryStoreView: View {
             .contentShape(Capsule())
             .foregroundColor(active ? .accentColor : .primary)
             .buttonStyle(.plain)
-    }
-
-    private func pickGroup(_ i: Int) {
-        searchFocused = false
-        groupIndex = i
-        selectedTag = groups[i].tags.first
-        searching = false
-        keyword = ""
-        Task { await load() }
     }
 
     private func pickTag(_ tag: String) {

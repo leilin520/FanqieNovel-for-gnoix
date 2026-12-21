@@ -91,6 +91,7 @@ struct ReaderView: View {
                     MangaReader(work: work, chapter: current)
                 case .drama:
                     DramaPlayer(work: work, chapter: current,
+                                chromeVisible: showChrome,
                                 onPlaying: { scheduleChromeHide() },
                                 onBlocked: { showChromeNow() })
                 }
@@ -99,8 +100,8 @@ struct ReaderView: View {
             .contentShape(Rectangle())
             .onTapGesture { tapContent() }
             .overlay {
-                // 短剧上下栏隐藏时：点中间唤出（盖住 VideoPlayer
-                // 控件区，第一下只唤栏，之后系统控件照常可用）
+                // 短剧上下栏隐藏时：点中间唤出（第一下只唤栏，
+                // 之后自定义控件照常可用）
                 if work.kind == .drama, !showChrome {
                     Color.clear
                         .contentShape(Rectangle())
@@ -273,6 +274,10 @@ struct NovelReader: View {
     // 本章滚动进度 0...1（页眉页脚「章节进度」）
     @State private var chapterFraction: Double = 0
     @State private var viewportHeight: CGFloat = 0
+    // 分页结果缓存（引用型，渲染中可写）：精确测量分页较贵，
+    // 拖动翻页每帧重算会卡，输入不变直接复用
+    final class PageCache { var key = ""; var pages: [[String]] = [] }
+    @State private var pageCache = PageCache()
 
     private var rs: ReaderSettings { store.settings.reader }
     private var bgColors: [Color] {
@@ -505,67 +510,133 @@ struct NovelReader: View {
     }
 
     // MARK: 分页阅读（左右/覆盖/滑动/仿真/无动画）
-    /// 按当前字号/行距/边距估算每页行数切页；长段跨页切分。
-    /// 估算分页（非 TextKit 精确排版），页末可能留白。
+    /// 精确测量分页：用与 ParaLabel 相同的字体/字距/行距/缩进
+    /// 实测每段高度，按页高填满，长段二分切分填满本页，
+    /// 页末只剩不到一行空白（旧估算分页留白约 1/3 页）。
+    private func measuredHeight(_ text: String, width: CGFloat,
+                                title: Bool = false) -> CGFloat {
+        let weights: [UIFont.Weight] = [.light, .regular, .bold]
+        let aligns: [NSTextAlignment] = [.justified, .left, .center, .right]
+        let style = NSMutableParagraphStyle()
+        style.alignment = title ? .left
+            : aligns[clamped(rs.alignIndex, 0, aligns.count - 1)]
+        style.lineSpacing = title ? 0 : CGFloat(effectiveLineSpacing)
+        style.lineBreakMode = .byWordWrapping
+        style.firstLineHeadIndent = title ? 0
+            : CGFloat(rs.indentChars * rs.fontSize)
+        let font = title
+            ? UIFont.systemFont(ofSize: CGFloat(rs.fontSize * rs.titleScale),
+                                weight: .bold)
+            : UIFont.systemFont(
+                ofSize: CGFloat(rs.fontSize),
+                weight: weights[clamped(rs.fontWeightIndex,
+                                        0, weights.count - 1)])
+        let attr = NSAttributedString(string: text, attributes: [
+            .font: font,
+            .kern: NSNumber(value: rs.charSpacing),
+            .paragraphStyle: style,
+        ])
+        let rect = attr.boundingRect(
+            with: CGSize(width: width,
+                         height: CGFloat.greatestFiniteMagnitude),
+            options: [.usesLineFragmentOrigin, .usesFontLeading],
+            context: nil)
+        return ceil(rect.height)
+    }
+
     private func paginate() -> [[String]] {
         guard pageSize.width > 50, pageSize.height > 50,
               !paras.isEmpty else {
             return paras.isEmpty ? [[]] : [paras]
         }
-        let textWidth = max(60, pageSize.width - rs.marginLeft - rs.marginRight)
-        let charsPerLine = max(8, Int(textWidth
-                                      / max(8, rs.fontSize + rs.charSpacing)))
-        // 行高估算宁可保守（页末留白）不可冒进（末行被裁且
-        // 跳过看不到）：中文字体实际行高约 1.3 倍字号
-        let lineHeight = rs.fontSize * 1.32 + effectiveLineSpacing
-        // 每页顶部固定占 chapterTop + marginTop（pageView 的
-        // 章前距），容量必须扣掉；锁定提示在末页占约 2 行
-        var capacity = max(3, Int((pageSize.height - rs.chapterTop
-                                   - rs.marginTop - rs.marginBottom)
-                                  / lineHeight))
-        if locked { capacity = max(3, capacity - 2) }
-        func lines(of para: String) -> Int {
-            max(1, Int(ceil(Double(para.count + Int(rs.indentChars))
-                            / Double(charsPerLine))))
-        }
-        // 标题占行（只算第一页）
-        let titleLines = max(1, Int(ceil(rs.titleScale * 1.6)))
-            + Int(ceil(rs.titleBottom / lineHeight))
+        let key = "\(chapter.id)|\(paras.count)|"
+            + "\(paras.reduce(0) { $0 + $1.count })|\(displayTitle)|"
+            + "\(Int(pageSize.width))x\(Int(pageSize.height))|"
+            + "\(rs.fontSize)|\(rs.charSpacing)|\(effectiveLineSpacing)|"
+            + "\(rs.paragraphSpacing)|\(rs.indentChars)|\(rs.alignIndex)|"
+            + "\(rs.fontWeightIndex)|\(rs.marginLeft)|\(rs.marginRight)|"
+            + "\(rs.marginTop)|\(rs.marginBottom)|\(rs.chapterTop)|"
+            + "\(rs.titleScale)|\(rs.titleBottom)|\(separatorCount)"
+        if pageCache.key == key { return pageCache.pages }
+
+        let textWidth = max(60, pageSize.width - rs.marginLeft
+                            - rs.marginRight)
+        // -4 安全边：UILabel 实际高与 boundingRect 可能差几 pt，
+        // 防末行被裁；仍只剩不到一行空白
+        let capacity = max(80, pageSize.height - rs.chapterTop
+                           - rs.marginTop - rs.marginBottom - 4)
+        let gap: CGFloat = separatorCount > 0
+            ? CGFloat(separatorCount) * 0.5
+                + CGFloat(max(0, separatorCount - 1)) * 3
+                + max(2, rs.paragraphSpacing / 2) * 2
+            : CGFloat(rs.paragraphSpacing)
+        let lineHeight = measuredHeight("字", width: textWidth)
+
         var pages: [[String]] = []
         var page: [String] = []
-        var used = titleLines
+        var used = measuredHeight(displayTitle, width: textWidth,
+                                  title: true)
+            + CGFloat(rs.titleBottom)
         var queue = paras
         while !queue.isEmpty {
             let para = queue.removeFirst()
-            let need = lines(of: para)
-                + Int(ceil(rs.paragraphSpacing / lineHeight))
-            if used + need <= capacity {
+            let lead = page.isEmpty ? 0 : gap
+            let h = measuredHeight(para, width: textWidth)
+            if used + lead + h <= capacity {
                 page.append(para)
-                used += need
-            } else if need > capacity - used {
-                // 本页剩余装不下整段（包括第一页标题占行后
-                // 装不下）：切分填满本页，余下进下一页，
-                // 不能整段硬塞导致底部文字被裁
-                // 长段切分：本页剩余行数能装多少切多少
-                let remain = max(1, capacity - used)
-                let take = max(charsPerLine,
-                               remain * charsPerLine - Int(rs.indentChars))
-                if para.count > take {
-                    page.append(String(para.prefix(take)))
-                    queue.insert(String(para.dropFirst(take)), at: 0)
-                } else {
-                    page.append(para)
-                }
-                pages.append(page)
-                page = []
-                used = 0
-            } else {
-                pages.append(page)
-                page = [para]
-                used = need
+                used += lead + h
+                continue
             }
+            // 整段装不下：切分填满本页剩余高度
+            let remain = capacity - used - lead
+            if remain < lineHeight {
+                // 剩余不到一行：整段进下一页（本页为空则强制切，
+                // 防死循环）
+                if !page.isEmpty {
+                    pages.append(page)
+                    page = []
+                    used = 0
+                    queue.insert(para, at: 0)
+                    continue
+                }
+            }
+            let chars = Array(para)
+            var lo = 1
+            var hi = chars.count - 1
+            var take = 0
+            while lo <= hi {
+                let mid = (lo + hi) / 2
+                let chunk = String(chars[0..<mid])
+                if measuredHeight(chunk, width: textWidth) <= remain {
+                    take = mid
+                    lo = mid + 1
+                } else {
+                    hi = mid - 1
+                }
+            }
+            if take <= 0 {
+                if !page.isEmpty {
+                    pages.append(page)
+                    page = []
+                    used = 0
+                    queue.insert(para, at: 0)
+                    continue
+                }
+                take = min(chars.count, 20)
+            }
+            if take >= chars.count {
+                page.append(para)
+            } else {
+                page.append(String(chars[0..<take]))
+                queue.insert(String(chars[take...]), at: 0)
+            }
+            pages.append(page)
+            page = []
+            used = 0
         }
         if !page.isEmpty || pages.isEmpty { pages.append(page) }
+        pageCache.key = key
+        pageCache.pages = pages
         return pages
     }
 
@@ -1551,15 +1622,56 @@ private extension Data {
     }
 }
 
-// MARK: 短剧播放
+// MARK: 短剧播放（自定义控件：倍速右上角、全屏右下角，
+/// 自适应横竖——横屏视频全屏旋转 90°，竖屏视频竖屏全屏）
+private final class PlayerHostView: UIView {
+    override class var layerClass: AnyClass { AVPlayerLayer.self }
+    var playerLayer: AVPlayerLayer { layer as! AVPlayerLayer }
+}
+
+private struct PlayerLayerView: UIViewRepresentable {
+    let player: AVPlayer
+    func makeUIView(context: Context) -> PlayerHostView {
+        let v = PlayerHostView()
+        v.backgroundColor = .black
+        v.playerLayer.player = player
+        v.playerLayer.videoGravity = .resizeAspect
+        return v
+    }
+    func updateUIView(_ v: PlayerHostView, context: Context) {
+        if v.playerLayer.player !== player {
+            v.playerLayer.player = player
+        }
+        v.playerLayer.videoGravity = .resizeAspect
+    }
+}
+
 struct DramaPlayer: View {
     let work: Work
     let chapter: Chapter
+    var chromeVisible: Bool = true
     var onPlaying: () -> Void = {}
     var onBlocked: () -> Void = {}
     @State private var player: AVPlayer?
     @State private var error: String?
     @State private var loading = true
+    @State private var rate: Double = 1
+    @State private var isPlaying = false
+    @State private var currentTime: Double = 0
+    @State private var duration: Double = 0
+    @State private var isSeeking = false
+    @State private var seekValue: Double = 0
+    @State private var fullscreen = false
+    @State private var fsControls = true
+    @State private var isLandscape = false
+    // 全屏退出后重建内嵌 layer（同一 player 双 layer 时
+    // 内嵌那个可能不刷新）
+    @State private var layerTick = 0
+    final class ObserverBox {
+        var token: Any?
+        weak var player: AVPlayer?
+    }
+    @State private var observerBox = ObserverBox()
 
     var body: some View {
         Group {
@@ -1570,21 +1682,200 @@ struct DramaPlayer: View {
                 LoadStateView(message: error) { Task { await load() } }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if let player {
-                // 不 ignoresSafeArea：视频只占顶/底栏之间的内容区，不压 chrome
-                VideoPlayer(player: player)
+                ZStack {
+                    PlayerLayerView(player: player)
+                        .id(layerTick)
+                    if chromeVisible {
+                        controls(fullscreenMode: false)
+                    }
+                }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        // 黑底只铺内容区，不铺安全区，顶/底栏仍在正常 backdrop 上可读
         .background(Color.black)
         .task(id: chapter.id) { await load() }
-        .onDisappear { player?.pause() }
+        .onDisappear {
+            player?.pause()
+            removeObserver()
+        }
+        .fullScreenCover(isPresented: $fullscreen,
+                         onDismiss: { layerTick += 1 }) {
+            fullscreenView
+        }
+    }
+
+    @ViewBuilder
+    private var fullscreenView: some View {
+        GeometryReader { geo in
+            ZStack {
+                Color.black.ignoresSafeArea()
+                if let player {
+                    if isLandscape {
+                        // 宿主竖屏锁：横屏视频把播放器连控件旋转 90°
+                        ZStack {
+                            PlayerLayerView(player: player)
+                            if fsControls {
+                                controls(fullscreenMode: true)
+                            }
+                        }
+                        .frame(width: geo.size.height,
+                               height: geo.size.width)
+                        .rotationEffect(.degrees(90))
+                        .position(x: geo.size.width / 2,
+                                  y: geo.size.height / 2)
+                    } else {
+                        ZStack {
+                            PlayerLayerView(player: player)
+                            if fsControls {
+                                controls(fullscreenMode: true)
+                            }
+                        }
+                        .ignoresSafeArea()
+                    }
+                }
+            }
+            .contentShape(Rectangle())
+            .onTapGesture {
+                withAnimation { fsControls.toggle() }
+            }
+        }
+        .background(Color.black)
+        .statusBar(hidden: true)
+    }
+
+    /// 自定义控件：倍速右上角，播放/暂停居中，
+    /// 底部进度条 + 右下角全屏按钮
+    private func controls(fullscreenMode: Bool) -> some View {
+        VStack {
+            HStack {
+                Spacer()
+                Menu {
+                    ForEach([0.5, 0.75, 1.0, 1.25, 1.5, 2.0],
+                            id: \.self) { r in
+                        Button {
+                            rate = r
+                            if isPlaying {
+                                player?.rate = Float(r)
+                            }
+                        } label: {
+                            if rate == r {
+                                Label(rateText(r),
+                                      systemImage: "checkmark")
+                            } else {
+                                Text(rateText(r))
+                            }
+                        }
+                    }
+                } label: {
+                    Text(rateText(rate))
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 12).padding(.vertical, 6)
+                        .background(Color.black.opacity(0.45),
+                                    in: Capsule())
+                        .contentShape(Capsule())
+                }
+            }
+            Spacer()
+            Button {
+                togglePlay()
+            } label: {
+                Image(systemName: isPlaying
+                      ? "pause.circle.fill" : "play.circle.fill")
+                    .font(.system(size: 56))
+                    .foregroundColor(.white.opacity(0.9))
+                    .shadow(color: .black.opacity(0.4), radius: 6)
+            }
+            .buttonStyle(.plain)
+            Spacer()
+            HStack(spacing: 10) {
+                Text(timeText(isSeeking ? seekValue : currentTime))
+                    .font(.caption).foregroundColor(.white)
+                    .monospacedDigit()
+                Slider(value: Binding(
+                    get: { isSeeking ? seekValue : currentTime },
+                    set: { seekValue = $0 }),
+                       in: 0...max(1, duration),
+                       onEditingChanged: { editing in
+                           if editing {
+                               isSeeking = true
+                               seekValue = currentTime
+                           } else {
+                               isSeeking = false
+                               player?.seek(
+                                   to: CMTime(seconds: seekValue,
+                                              preferredTimescale: 600))
+                           }
+                       })
+                    .tint(.white)
+                Text(timeText(duration))
+                    .font(.caption).foregroundColor(.white)
+                    .monospacedDigit()
+                Button {
+                    if fullscreenMode {
+                        fullscreen = false
+                    } else {
+                        fsControls = true
+                        fullscreen = true
+                    }
+                } label: {
+                    Image(systemName: fullscreenMode
+                          ? "arrow.down.right.and.arrow.up.left"
+                          : "arrow.up.left.and.arrow.down.right")
+                        .font(.body.weight(.semibold))
+                        .foregroundColor(.white)
+                        .frame(width: 36, height: 36)
+                        .background(Color.black.opacity(0.45),
+                                    in: Circle())
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(fullscreenMode ? "退出全屏" : "全屏")
+            }
+            .padding(.horizontal, 14).padding(.vertical, 8)
+            .background(Color.black.opacity(0.35),
+                        in: RoundedRectangle(cornerRadius: 14))
+        }
+        .padding(12)
+    }
+
+    private func rateText(_ r: Double) -> String {
+        r == 1 ? "倍速" : String(format: "%.2gx", r)
+    }
+
+    private func timeText(_ t: Double) -> String {
+        guard t.isFinite, t >= 0 else { return "00:00" }
+        let total = Int(t)
+        return String(format: "%02d:%02d", total / 60, total % 60)
+    }
+
+    private func togglePlay() {
+        guard let player else { return }
+        if isPlaying {
+            player.pause()
+            isPlaying = false
+        } else {
+            if duration > 0, currentTime >= duration - 0.5 {
+                player.seek(to: .zero)
+            }
+            player.rate = Float(rate)
+            isPlaying = true
+        }
+    }
+
+    private func removeObserver() {
+        if let token = observerBox.token {
+            observerBox.player?.removeTimeObserver(token)
+        }
+        observerBox.token = nil
+        observerBox.player = nil
     }
 
     private func load() async {
         loading = true; error = nil
         onBlocked()
         player?.pause()
+        removeObserver()
         do {
             let url = try await API.dramaPlayURL(seriesId: work.id, vid: chapter.id)
             let asset = AVURLAsset(url: url, options: [
@@ -1595,9 +1886,39 @@ struct DramaPlayer: View {
             ])
             guard !Task.isCancelled else { return }
             let item = AVPlayerItem(asset: asset)
-            player = AVPlayer(playerItem: item)
-            player?.play()
+            let p = AVPlayer(playerItem: item)
+            player = p
+            p.rate = Float(rate)
+            isPlaying = true
             onPlaying()
+            // 视频方向：横屏全屏旋转，竖屏竖屏全屏
+            Task {
+                if let track = try? await asset.loadTracks(
+                    withMediaType: .video).first,
+                   let size = try? await track.load(.naturalSize),
+                   let transform = try? await track.load(
+                    .preferredTransform) {
+                    let rect = CGRect(origin: .zero, size: size)
+                        .applying(transform)
+                    isLandscape = abs(rect.width) > abs(rect.height)
+                }
+            }
+            observerBox.player = p
+            observerBox.token = p.addPeriodicTimeObserver(
+                forInterval: CMTime(seconds: 0.5,
+                                    preferredTimescale: 600),
+                queue: .main) { time in
+                if !isSeeking {
+                    currentTime = time.seconds.isFinite
+                        ? time.seconds : 0
+                }
+                if let d = p.currentItem?.duration.seconds,
+                   d.isFinite, d > 0 {
+                    duration = d
+                }
+                isPlaying = p.timeControlStatus == .playing
+                    || p.rate > 0
+            }
             // AVPlayerItem 自身失败（签名过期/403/编码不支持）不会抛错，
             // 轮询 status 把失败显出来给重试入口，避免黑屏死路
             Task {
