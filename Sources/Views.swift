@@ -485,12 +485,7 @@ struct DetailView: View {
                 if loading {
                     ProgressView().frame(maxWidth: .infinity).padding(.vertical, 30)
                 } else if let error {
-                    // 短剧签名限制重试无意义，不给重试按钮
-                    if work.kind == .drama {
-                        LoadStateView(message: error)
-                    } else {
-                        LoadStateView(message: error) { Task { await load() } }
-                    }
+                    LoadStateView(message: error) { Task { await load() } }
                 } else {
                     LazyVStack(spacing: 0) {
                         ForEach(chapters) { ch in
@@ -499,10 +494,6 @@ struct DetailView: View {
                                     Text(ch.title).lineLimit(1)
                                         .foregroundColor(.primary)
                                     Spacer()
-                                    if ch.locked {
-                                        Image(systemName: "lock.fill")
-                                            .font(.caption).foregroundColor(.secondary)
-                                    }
                                 }
                                 .padding(.vertical, 10)
                                 .contentShape(Rectangle())
@@ -536,10 +527,9 @@ struct DetailView: View {
                 }
                 chapters = try await API.novelChapters(work.id)
             } else if work.kind == .drama {
-                chapters = []
-                error = "短剧剧集与取流接口需要 App 签名，无签名拿不到（发现列表可正常浏览）。后续版本考虑接入签名核心。"
-                loading = false
-                return
+                // 核心 detail 分集（Chapter id=vid），播放走核心 play
+                chapters = try await API.appDirectory(bookId: work.id,
+                                                      kind: .drama)
             } else {
                 chapters = try await API.appDirectory(bookId: work.id, kind: work.kind)
             }

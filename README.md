@@ -9,29 +9,27 @@ Gnoix 插件：首页书架，顶栏跟己阅插件版一样（左番茄图标�
 
 ## 许可证说明
 
-界面形态参考 https://github.com/POf-L/Fanqie-novel-Downloader 。
+开发灵感来自 https://github.com/POf-L/Fanqie-novel-Downloader 。
 该仓库无 LICENSE 文件，公开仓库仅含文档/脚本/测试，README 声明
 App 源码在另一未公开仓库。本插件全部重写，未使用其任何代码、
 图标与素材；名称按使用者要求取「番茄小说」，属二创、非官方版，
 与字节跳动/番茄小说无关联。内容版权归原作者与平台所有。
 
-## 接口说明（2026-12-21 无签名实测）
+## 接口说明（2026-12-21 签名版实测）
 
-- 小说：fanqienovel.com 公开 Web 接口（推荐/巅峰/分类榜 rank/category
-  全参数、出版书单、详情、目录、章节正文 PUA 解码）+ 首页 SSR；
-  完结榜无独立接口，用书库完结筛选逐本补明文。锁定章节服务器只
-  下发约 200 字试读预览，全文不在客户端。
-- 搜索/热搜：novel.snssdk.com 轻量搜索无签名通（genre 0 小说/1 漫画，分页 4 页合并、精确书名排前）；热搜词 search/cue/v 通。
-  下载器走 App 签名搜索（search/tab 无签名空体，2026-12-21 实测），
-  个别书轻量搜索仍可能搜不到。
-- 章节全文：先试 App 全文接口 batch_full/full（下载器同路，无签名
-  机房 IP 空体、手机网络可能放行），不行回退官网 SSR（锁定章只有
-  约 200 字试读）。下载器能看完是因其带 App 签名。
-- 漫画：轻量搜索 genre=1 热门词聚合发现 + 搜索、官网目录、reader
-  页 content PUA 反解图片链接。bookmall/tab 实测返回小说推荐
-  （tab_type 被忽略），不用。
-- 短剧：发现/搜索/剧集/取流全部需 App 签名，无签名接口不存在，
-  插件内明确提示，后续考虑接入签名核心（如映果的 lvguo-core）。
+v1.2.0 起内置 lvguo-core（GPL-3.0，见 Vendor/NOTICE.md）签名
+核心，新增 fanqie.request / fanqie.content 两个动作。VM 实测通：
+签名搜索（小说 tab_type=1 genre 过滤、漫画 genre=1、短剧
+tab_type=11）、bookmall 发现（漫画 tab_type=9 / 短剧 8）、签名
+目录（小说/漫画）、registerkey 换密钥 + batch_full 正文 AES 解密
+（锁定章全文、漫画 picInfos 图片 JSON）、短剧核心
+search/detail/rank/home。短剧 play 取流走核心本地解密服务
+（与映果同一核心+补丁，真机为准）。
+
+- 小说榜单/分类/经典仍走 fanqienovel.com 公开 Web 接口；
+  经典为出版书单（data.publication_list）。
+- 搜索/正文/漫画图片签名路失败时回退无签名路（轻量搜索、SSR
+  试读、reader 页 PUA 反解）。
 
 ## 编译
 

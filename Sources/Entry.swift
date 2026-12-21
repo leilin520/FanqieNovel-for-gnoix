@@ -2,8 +2,10 @@ import Foundation
 import SwiftUI
 import GnoixPluginKit
 
-/// 番茄小说 Gnoix 插件。界面形态参考 POf-L/Fanqie-novel-Downloader
+/// 番茄小说 Gnoix 插件。开发灵感来自 POf-L/Fanqie-novel-Downloader
 /// （该仓库无许可证且源码未公开），全部重写，未使用其代码与图标。
+/// 签名/解密/短剧取流走 lvguo-core（GPL-3.0，静态链接，
+/// Vendor 随包提供源码与许可证，见 Core.swift）。
 @objc(FanqiePluginEntry)
 @MainActor
 public final class FanqiePluginEntry: NSObject, GnoixPluginEntryPoint {
@@ -25,7 +27,7 @@ public final class FanqieModule: GnoixModule {
         title: "番茄小说",
         iconSystemName: "book.fill",
         order: 140,
-        version: "1.1.0"
+        version: "1.2.0"
     )
     public static var capabilities: Set<GnoixCapability> = [.largeCache]
 

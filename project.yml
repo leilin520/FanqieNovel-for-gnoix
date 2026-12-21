@@ -46,4 +46,9 @@ targets:
       PRODUCT_BUNDLE_IDENTIFIER: com.gnoix.Fanqie
       SWIFT_VERSION: "5.0"
       DEFINES_MODULE: "YES"
-      OTHER_LDFLAGS: $(inherited) -lz
+      # 内置 lvguo-core 签名核心（Rust 静态库，CI 里 Vendor/build-core.sh 编译，
+      # Vendor 源码包 CI 从 Gnoix-HongGuoPlugin 拉取 + 本仓库 0006 补丁）：
+      SWIFT_INCLUDE_PATHS: $(SRCROOT)/Vendor/lvguo/include
+      HEADER_SEARCH_PATHS: $(SRCROOT)/Vendor/lvguo/include
+      LIBRARY_SEARCH_PATHS: $(SRCROOT)/Vendor/lvguo/ios
+      OTHER_LDFLAGS: $(inherited) -lz -llvguo_core -liconv -lresolv -framework Security -framework SystemConfiguration -framework CoreFoundation

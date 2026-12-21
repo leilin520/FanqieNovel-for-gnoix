@@ -92,10 +92,6 @@ struct ReaderView: View {
                                 Image(systemName: "checkmark")
                                     .foregroundColor(.accentColor)
                             }
-                            if ch.locked {
-                                Image(systemName: "lock.fill")
-                                    .font(.caption).foregroundColor(.secondary)
-                            }
                         }
                     }
                 }
@@ -162,7 +158,7 @@ struct NovelReader: View {
                                 .frame(maxWidth: .infinity, alignment: .leading)
                         }
                         if locked {
-                            Text("本章为锁定章节，官网只提供试读预览，全文需在番茄小说 App 内解锁。")
+                            Text("本章全文暂时没取到，先显示试读预览，稍后重试可读全文。")
                                 .font(.footnote).foregroundColor(.secondary)
                                 .padding(.top, 16)
                         }
@@ -206,8 +202,10 @@ struct NovelReader: View {
     private func load() async {
         loading = true; error = nil
         do {
-            let r = try await API.novelContent(itemId: chapter.id)
-            title = r.title; text = r.text; locked = r.locked || chapter.locked
+            let r = try await API.novelContent(itemId: chapter.id,
+                                               bookId: work.id)
+            // 签名核心取到全文时 locked=false；只有回退 SSR 预览才提示
+            title = r.title; text = r.text; locked = r.locked
         } catch {
             self.error = error.localizedDescription
         }
@@ -316,7 +314,8 @@ struct MangaReader: View {
     private func load() async {
         loading = true; error = nil
         do {
-            images = try await API.mangaImages(itemId: chapter.id)
+            images = try await API.mangaImages(itemId: chapter.id,
+                                               bookId: work.id)
         } catch {
             self.error = error.localizedDescription
         }

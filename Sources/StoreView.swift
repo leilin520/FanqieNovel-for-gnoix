@@ -1,32 +1,119 @@
 import SwiftUI
 
-/// 书城：小说 | 短剧 | 漫画（导航条下一行左上切换）
+/// 书城（lei 规格）：
+/// 第一行：小说/短剧/漫画做成一个按钮，点一下循环切换
+/// （显示当前，如「小说 ⇄」，放原小说按钮位置）；其后胶囊气泡：
+/// 小说版 排行榜/分类发现/猜你喜欢，短剧/漫画版 排行榜/分类/热门推荐；
+/// 行尾图册/列表切换。
+/// 第二行：小说版 推荐/小说/经典胶囊气泡；短剧/漫画版搜索框+搜索按钮。
+/// kind 与各 kind 的 section 状态都在这里持有，切换 kind 不丢各自位置。
 struct StoreView: View {
     @ObservedObject var store = Store.shared
     @State private var kind: WorkKind = .novel
+    @State private var novelSection = 0  // 0 排行榜 1 分类发现 2 猜你喜欢
+    @State private var dramaSection = 2  // 0 排行榜 1 分类 2 热门推荐
+    @State private var mangaSection = 2  // 同上
+
+    private var section: Binding<Int> {
+        Binding(
+            get: {
+                switch kind {
+                case .novel: return novelSection
+                case .drama: return dramaSection
+                case .manga: return mangaSection
+                }
+            },
+            set: { value in
+                switch kind {
+                case .novel: novelSection = value
+                case .drama: dramaSection = value
+                case .manga: mangaSection = value
+                }
+            })
+    }
+
+    private var grid: Binding<Bool> {
+        Binding(
+            get: {
+                switch kind {
+                case .novel: return store.settings.storeGridNovel
+                case .drama: return store.settings.storeGridDrama
+                case .manga: return store.settings.storeGridManga
+                }
+            },
+            set: { value in
+                switch kind {
+                case .novel: store.settings.storeGridNovel = value
+                case .drama: store.settings.storeGridDrama = value
+                case .manga: store.settings.storeGridManga = value
+                }
+                store.saveSettings()
+            })
+    }
+
+    private var sectionTitles: [String] {
+        kind == .novel ? ["排行榜", "分类发现", "猜你喜欢"]
+                       : ["排行榜", "分类", "热门推荐"]
+    }
 
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
-                ForEach([WorkKind.novel, .drama, .manga], id: \.self) { k in
-                    Button(k.title) {
-                        withAnimation(.easeInOut(duration: 0.18)) { kind = k }
+                // 循环切换按钮：小说 → 短剧 → 漫画 → 小说
+                Button {
+                    withAnimation(.easeInOut(duration: 0.18)) {
+                        switch kind {
+                        case .novel: kind = .drama
+                        case .drama: kind = .manga
+                        case .manga: kind = .novel
+                        }
                     }
-                    .font(.body.weight(kind == k ? .bold : .regular))
-                    .padding(.horizontal, 16).padding(.vertical, 7)
-                    .background(kind == k ? Color.accentColor
-                                : Color.secondary.opacity(0.15), in: Capsule())
-                    .foregroundColor(kind == k ? .white : .primary)
+                } label: {
+                    Text("\(kind.title) ⇄")
+                        .font(.system(size: 15, weight: .semibold))
+                        .lineLimit(1)
+                        .padding(.horizontal, 12).padding(.vertical, 8)
+                        .background(Color.accentColor, in: Capsule())
+                        .foregroundColor(.white)
                 }
-                Spacer()
+                .accessibilityLabel("当前\(kind.title)，点按切换")
+
+                ForEach(Array(sectionTitles.enumerated()), id: \.offset) { i, t in
+                    Button(t) {
+                        withAnimation(.easeInOut(duration: 0.18)) {
+                            section.wrappedValue = i
+                        }
+                    }
+                    .font(.system(size: 14,
+                                  weight: section.wrappedValue == i
+                                      ? .semibold : .medium))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 8)
+                    .background(section.wrappedValue == i
+                                ? Color.accentColor.opacity(0.18)
+                                : Color.secondary.opacity(0.12),
+                                in: Capsule())
+                    .foregroundColor(section.wrappedValue == i
+                                     ? .accentColor : .primary)
+                }
+                GridToggle(grid: grid)
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 8)
 
+            // .id(kind.rawValue)：短剧/漫画同为 MediaStoreView，不加 id 会复用
+            // @State 把上一 kind 的列表带过来且 .task 不重跑
             switch kind {
-            case .novel: NovelStoreView()
-            case .drama: MediaStoreView(kind: .drama)
-            case .manga: MediaStoreView(kind: .manga)
+            case .novel:
+                NovelStoreView(section: section, grid: grid).id(kind.rawValue)
+            case .drama:
+                MediaStoreView(kind: .drama, section: section, grid: grid)
+                    .id(kind.rawValue)
+            case .manga:
+                MediaStoreView(kind: .manga, section: section, grid: grid)
+                    .id(kind.rawValue)
             }
         }
     }
@@ -34,8 +121,8 @@ struct StoreView: View {
 
 // MARK: 小说书城
 struct NovelStoreView: View {
-    @ObservedObject var store = Store.shared
-    @State private var section = 0 // 0 排行榜 1 分类发现 2 猜你喜欢
+    @Binding var section: Int
+    @Binding var grid: Bool
     @State private var tab = 0     // 0 推荐 1 小说 2 经典
     @State private var rankBoard = 0
     @State private var gender = 0
@@ -45,44 +132,20 @@ struct NovelStoreView: View {
     @State private var loading = false
     @State private var error: String?
 
-    private var grid: Binding<Bool> {
-        Binding(get: { store.settings.storeGridNovel },
-                set: { store.settings.storeGridNovel = $0; store.saveSettings() })
-    }
-
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                // 排行榜 / 分类发现 / 猜你喜欢 一行
+                // 第二行：推荐 / 小说 / 经典胶囊气泡
                 HStack(spacing: 10) {
-                    ForEach(Array(["排行榜", "分类发现", "猜你喜欢"].enumerated()),
-                            id: \.offset) { i, t in
-                        Button(t) { section = i; Task { await load() } }
-                            .font(.body.weight(section == i ? .bold : .medium))
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 12)
-                            .background(section == i ? Color.accentColor.opacity(0.18)
-                                        : Color.secondary.opacity(0.12),
-                                        in: RoundedRectangle(cornerRadius: 12))
-                            .foregroundColor(section == i ? .accentColor : .primary)
-                    }
-                    GridToggle(grid: grid)
-                }
-                .padding(.horizontal, 16)
-
-                // 推荐 / 小说 / 经典 一行
-                HStack(spacing: 22) {
                     ForEach(Array(["推荐", "小说", "经典"].enumerated()),
                             id: \.offset) { i, t in
                         Button(t) { tab = i; Task { await load() } }
-                            .font(.title3.weight(tab == i ? .bold : .regular))
-                            .foregroundColor(tab == i ? .primary : .secondary)
-                            .overlay(alignment: .bottom) {
-                                if tab == i {
-                                    Capsule().fill(Color.accentColor)
-                                        .frame(height: 3).offset(y: 6)
-                                }
-                            }
+                            .font(.subheadline.weight(tab == i ? .semibold : .medium))
+                            .padding(.horizontal, 18).padding(.vertical, 7)
+                            .background(tab == i ? Color.accentColor
+                                        : Color.secondary.opacity(0.15),
+                                        in: Capsule())
+                            .foregroundColor(tab == i ? .white : .primary)
                     }
                     Spacer()
                 }
@@ -105,7 +168,7 @@ struct NovelStoreView: View {
                 } else if works.isEmpty {
                     LoadStateView(message: "暂无内容，下拉或点重试") { Task { await load() } }
                 } else {
-                    WorkListView(works: works, grid: grid, ranked: section == 0)
+                    WorkListView(works: works, grid: $grid, ranked: section == 0)
                 }
             }
             .padding(.top, 4)
@@ -113,6 +176,7 @@ struct NovelStoreView: View {
         }
         .refreshable { await load() }
         .task { if works.isEmpty { await load() } }
+        .onChange(of: section) { _ in Task { await load() } }
     }
 
     private var categoryChips: some View {
@@ -208,41 +272,41 @@ struct NovelStoreView: View {
     }
 }
 
-// MARK: 漫画 / 短剧书城（v1 只有热门推荐一个发现接口，不假装排行榜/分类）
+// MARK: 漫画 / 短剧书城
+/// section：0 排行榜 1 分类 2 热门推荐（胶囊在 StoreView 第一行）。
+/// 短剧：排行榜=核心 rank，分类=分类词核心 search，热门推荐=核心
+/// home forYou；漫画：排行榜=签名搜索热门词聚合，分类=分类词签名
+/// 搜索，热门推荐=签名 bookmall tab 9。第二行搜索框+搜索按钮，
+/// 搜索结果覆盖当前 section，清空关键词回到 section 列表。
 struct MediaStoreView: View {
     let kind: WorkKind
-    @ObservedObject var store = Store.shared
+    @Binding var section: Int
+    @Binding var grid: Bool
     @State private var keyword = ""
+    @State private var searching = false
+    @State private var categoryIndex = 0
     @State private var works: [Work] = []
     @State private var loading = false
     @State private var error: String?
-    @State private var mode = "热门推荐"
 
-    private var grid: Binding<Bool> {
-        Binding(get: { kind == .manga ? store.settings.storeGridManga
-                    : store.settings.storeGridDrama },
-                set: {
-                    if kind == .manga { store.settings.storeGridManga = $0 }
-                    else { store.settings.storeGridDrama = $0 }
-                    store.saveSettings()
-                })
+    private var categoryWords: [String] {
+        kind == .drama
+            ? ["都市", "甜宠", "逆袭", "古装", "悬疑", "家庭", "职场", "乡村"]
+            : ["玄幻", "都市", "恋爱", "武侠", "科幻", "悬疑", "校园", "热血"]
+    }
+
+    private var sectionTitle: String {
+        switch section {
+        case 0: return "排行榜"
+        case 1: return "分类 · \(categoryWords[categoryIndex])"
+        default: return "热门推荐"
+        }
     }
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                HStack(spacing: 10) {
-                    Text("热门推荐")
-                        .font(.body.weight(.bold))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 12)
-                        .background(Color.accentColor.opacity(0.18),
-                                    in: RoundedRectangle(cornerRadius: 12))
-                        .foregroundColor(.accentColor)
-                    GridToggle(grid: grid)
-                }
-                .padding(.horizontal, 16)
-
+                // 第二行：搜索框 + 搜索按钮
                 HStack(spacing: 10) {
                     TextField(kind == .drama ? "输入短剧名称或编号"
                               : "输入漫画名称或编号", text: $keyword)
@@ -255,19 +319,29 @@ struct MediaStoreView: View {
                 }
                 .padding(.horizontal, 16)
 
+                if section == 1 && !searching {
+                    ChipRow(items: categoryWords, selected: $categoryIndex)
+                        .onChange(of: categoryIndex) { _ in
+                            Task { await load() }
+                        }
+                }
+
                 if loading {
                     ProgressView().frame(maxWidth: .infinity).padding(.vertical, 50)
                 } else if let error {
                     LoadStateView(message: error) { Task { await reload() } }
                 } else if works.isEmpty {
-                    LoadStateView(message: mode == "搜索"
+                    LoadStateView(message: searching
                                   ? "没有搜到，换个关键词试试"
-                                  : "暂无内容，下拉刷新试试")
+                                  : "暂无内容，下拉刷新试试") {
+                        Task { await reload() }
+                    }
                 } else {
-                    Text("\(mode) · \(works.count) 条结果")
+                    Text("\(searching ? "搜索" : sectionTitle) · \(works.count) 条结果")
                         .font(.subheadline).foregroundColor(.secondary)
                         .padding(.horizontal, 16)
-                    WorkListView(works: works, grid: grid)
+                    WorkListView(works: works, grid: $grid,
+                                 ranked: section == 0 && !searching)
                 }
             }
             .padding(.top, 4)
@@ -275,19 +349,44 @@ struct MediaStoreView: View {
         }
         .refreshable { await reload() }
         .task { if works.isEmpty { await load() } }
-        .onChange(of: keyword) { if $0.isEmpty && mode == "搜索" { Task { await load() } } }
+        .onChange(of: section) { _ in
+            searching = false
+            keyword = ""
+            Task { await load() }
+        }
+        .onChange(of: keyword) { value in
+            if value.isEmpty && searching {
+                searching = false
+                Task { await load() }
+            }
+        }
     }
 
-    /// 搜索态刷新重跑搜索，热门态刷新重跑发现
+    /// 搜索态刷新重跑搜索，section 态刷新重跑当前 section
     private func reload() async {
-        if mode == "搜索" { await search() } else { await load() }
+        if searching { await search() } else { await load() }
     }
 
     private func load() async {
         loading = true; error = nil
         do {
-            works = try await API.mediaDiscovery(kind: kind)
-            mode = "热门推荐"
+            switch section {
+            case 0:
+                if kind == .drama {
+                    works = try await API.dramaRank()
+                } else {
+                    works = try await API.mangaRank()
+                }
+            case 1:
+                let word = categoryWords[categoryIndex]
+                if kind == .drama {
+                    works = try await API.dramaCategory(word)
+                } else {
+                    works = try await API.mangaCategory(word)
+                }
+            default:
+                works = try await API.mediaDiscovery(kind: kind)
+            }
         } catch {
             self.error = error.localizedDescription
             works = []
@@ -298,17 +397,17 @@ struct MediaStoreView: View {
     private func search() async {
         let kw = keyword.trimmingCharacters(in: .whitespaces)
         guard !kw.isEmpty else { return }
-        mode = "搜索"
+        searching = true
         loading = true; error = nil
         do {
-            if kind == .manga {
-                works = try await API.snssdkSearch(kw, genre: 1)
-            } else {
+            if kind == .drama {
                 works = try await API.searchDrama(kw)
+            } else {
+                works = try await API.searchManga(kw)
             }
-            mode = "搜索"
         } catch {
             self.error = error.localizedDescription
+            works = []
         }
         loading = false
     }

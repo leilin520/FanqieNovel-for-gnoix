@@ -1,0 +1,163 @@
+--- a/core/src/runtime.rs
++++ b/core/src/runtime.rs
+@@ -470,6 +470,8 @@
+             "danmaku.send" => self.act_danmaku_send(sid, acct, &params).await,
+             "danmaku.like" => self.act_danmaku_like(acct, &params).await,
+             "play" => self.act_play(&params).await,
++            "fanqie.request" => self.act_fanqie_request(acct, &params).await,
++            "fanqie.content" => self.act_fanqie_content(acct, &params).await,
+ 
+             // ---------------- 历史 / 收藏 / 预约 / 进度 ----------------
+             "history.list" => self.act_history_list(acct, &params).await,
+@@ -532,6 +534,151 @@
+         }
+     }
+ 
++
++    async fn act_fanqie_request(self: &Arc<Self>, acct: &Arc<Account>, params: &Value) -> Result<Value, String> {
++        let path = pstr(params, "path");
++        if !path.starts_with("/reading/") && !path.starts_with("/novel/") {
++            return Err("path not allowed".into());
++        }
++        let host = { let h = pstr(params, "host"); if h.is_empty() { "https://api5-normal-sinfonlinea.fqnovel.com".to_string() } else { h } };
++        let mut q: Vec<(String,String)> = Vec::new();
++        if let Some(obj) = params["query"].as_object() {
++            for (k,v) in obj {
++                let val = match v { Value::String(s)=>s.clone(), Value::Number(n)=>n.to_string(), Value::Bool(b)=>b.to_string(), _=>continue };
++                q.push((k.clone(), val));
++            }
++        }
++        let body = if params["body"].is_null() { None } else { Some(&params["body"]) };
++        acct.signed(&host, &path, &q, body).await
++    }
++
++
++    async fn act_fanqie_content(self: &Arc<Self>, acct: &Arc<Account>, params: &Value) -> Result<Value, String> {
++        // 番茄正文：registerkey 换密钥 + batch_full + AES-CBC 解密（+gzip）。
++        // 密钥按设备缓存到 data_dir/fanqie_key.json，Invalid 时重新注册一次。
++        const SHARED: [u8; 16] = [172, 37, 198, 125, 221, 143, 56, 193, 179, 122, 35, 72, 130, 142, 34, 46];
++        fn aes_dec(key: &[u8], iv: &[u8], data: &[u8]) -> Result<Vec<u8>, String> {
++            use aes::cipher::{block_padding::Pkcs7, BlockDecryptMut, KeyIvInit};
++            type Dec = cbc::Decryptor<aes::Aes128>;
++            let mut buf = data.to_vec();
++            let out = Dec::new_from_slices(key, iv).map_err(|e| e.to_string())?
++                .decrypt_padded_mut::<Pkcs7>(&mut buf).map_err(|e| e.to_string())?;
++            Ok(out.to_vec())
++        }
++        fn aes_enc(key: &[u8], iv: &[u8], data: &[u8]) -> Result<Vec<u8>, String> {
++            use aes::cipher::{block_padding::Pkcs7, BlockEncryptMut, KeyIvInit};
++            type Enc = cbc::Encryptor<aes::Aes128>;
++            let mut buf = vec![0u8; data.len() + 16];
++            buf[..data.len()].copy_from_slice(data);
++            let out = Enc::new_from_slices(key, iv).map_err(|e| e.to_string())?
++                .encrypt_padded_mut::<Pkcs7>(&mut buf, data.len()).map_err(|e| e.to_string())?;
++            Ok(out.to_vec())
++        }
++        let mut item_ids: Vec<String> = Vec::new();
++        if let Some(arr) = params["item_ids"].as_array() {
++            for v in arr { if let Some(s) = v.as_str() { item_ids.push(s.to_string()); } }
++        }
++        let single = pstr(params, "item_id");
++        if !single.is_empty() { item_ids.push(single); }
++        if item_ids.is_empty() { return Err("item_ids empty".into()); }
++        let book_id = { let b = pstr(params, "book_id"); if b.is_empty() { "0".into() } else { b } };
++        let dev = acct.devices.get().await?;
++        let cache_path = self.data_dir.join("fanqie_key.json");
++        let load_key = |path: &std::path::Path, did: &str| -> Option<Vec<u8>> {
++            let raw = std::fs::read(path).ok()?;
++            let v: Value = serde_json::from_slice(&raw).ok()?;
++            if v["device_id"].as_str() != Some(did) { return None; }
++            hex::decode(v["key"].as_str()?).ok()
++        };
++        for attempt in 0..2 {
++            let key = match load_key(&cache_path, &dev.id) {
++                Some(k) if attempt == 0 => k,
++                _ => {
++                    // content = b64(iv || AES(shared, iv, reverse_hex(device_id)[..8]))
++                    let did_num: u128 = dev.id.parse().unwrap_or(0);
++                    let be = format!("{:032x}", did_num);
++                    let mut rev = String::new();
++                    let bytes = be.as_bytes();
++                    let mut i = bytes.len();
++                    while i >= 2 { rev.push_str(std::str::from_utf8(&bytes[i-2..i]).unwrap_or("")); i -= 2; }
++                    let data = hex::decode(&rev).unwrap_or_default();
++                    let iv: Vec<u8> = (0..16).map(|_| {
++                        let c = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
++                        c[(rand::random::<u8>() % 62) as usize]
++                    }).collect();
++                    let enc = aes_enc(&SHARED, &iv, &data[..8.min(data.len())])?;
++                    use base64::Engine;
++                    let content = base64::engine::general_purpose::STANDARD.encode([iv, enc].concat());
++                    let q = vec![
++                        ("version_code".into(), "73532".into()),
++                        ("version_name".into(), "7.3.5.32".into()),
++                    ];
++                    let m = acct.signed(
++                        "https://api5-normal-sinfonlinea.fqnovel.com",
++                        "/reading/crypt/registerkey", &q,
++                        Some(&json!({ "content": content })),
++                    ).await?;
++                    let key_b64 = m["data"]["key"].as_str().ok_or("registerkey no key")?;
++                    use base64::Engine as _;
++                    let raw = base64::engine::general_purpose::STANDARD.decode(key_b64)
++                        .map_err(|e| e.to_string())?;
++                    if raw.len() < 32 { return Err("registerkey key short".into()); }
++                    let k = aes_dec(&SHARED, &raw[..16], &raw[16..])?;
++                    let _ = std::fs::write(&cache_path, serde_json::to_vec(&json!({
++                        "device_id": dev.id, "key": hex::encode(&k),
++                    })).unwrap_or_default());
++                    k
++                }
++            };
++            let q = vec![
++                ("version_code".into(), "73532".into()),
++                ("version_name".into(), "7.3.5.32".into()),
++                ("item_ids".into(), item_ids.join(",")),
++                ("book_id".into(), book_id.clone()),
++                ("novel_text_type".into(), "1".into()),
++                ("req_type".into(), "1".into()),
++            ];
++            let m = acct.signed(
++                "https://api5-normal-sinfonlinea.fqnovel.com",
++                "/reading/reader/batch_full/v1/", &q, None,
++            ).await?;
++            let mut items = serde_json::Map::new();
++            let mut invalid = false;
++            if let Some(obj) = m["data"].as_object() {
++                for (id, item) in obj {
++                    let content = item["content"].as_str().unwrap_or("");
++                    if content.is_empty() || content == "Invalid" { invalid = true; continue; }
++                    use base64::Engine;
++                    let raw = match base64::engine::general_purpose::STANDARD.decode(content) {
++                        Ok(r) => r, Err(_) => continue,
++                    };
++                    if raw.len() < 32 { continue; }
++                    let plain = match aes_dec(&key, &raw[..16], &raw[16..]) {
++                        Ok(p) => p, Err(_) => { invalid = true; continue; }
++                    };
++                    let plain = if item["compress_status"].as_i64() == Some(1) {
++                        use std::io::Read;
++                        let mut out = Vec::new();
++                        let _ = flate2::read::GzDecoder::new(&plain[..]).read_to_end(&mut out);
++                        if out.is_empty() { plain } else { out }
++                    } else { plain };
++                    items.insert(id.clone(), json!({
++                        "xhtml": String::from_utf8_lossy(&plain).into_owned(),
++                    }));
++                }
++            }
++            if !items.is_empty() {
++                return Ok(json!({ "items": items }));
++            }
++            if invalid && attempt == 0 {
++                let _ = std::fs::remove_file(&cache_path);
++                continue;
++            }
++            return Err("正文接口返回空或 Invalid".into());
++        }
++        Err("正文获取失败".into())
++    }
++
+     async fn act_me(self: &Arc<Self>, acct: &Arc<Account>) -> Result<Value, String> {
+         if !acct.user.logged_in() {
+             return Ok(json!({ "loggedIn": false }));
