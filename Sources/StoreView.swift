@@ -3,7 +3,8 @@ import SwiftUI
 /// 书城（lei 规格）：
 /// 第一行：小说/短剧/漫画做成一个按钮，点一下循环切换
 /// （显示当前，如「小说 ⇄」，放原小说按钮位置）；其后胶囊气泡：
-/// 小说版 排行榜/分类发现/猜你喜欢，短剧/漫画版 排行榜/分类/热门推荐；
+/// 小说版 排行榜/分类发现/猜你喜欢，短剧版 筛选/排行榜/新剧，
+/// 漫画版 排行榜/分类/热门推荐；
 /// 行尾图册/列表切换。
 /// 第二行：小说版 推荐/小说/经典胶囊气泡；短剧/漫画版搜索框+搜索按钮。
 /// kind 与各 kind 的 section 状态都在这里持有，切换 kind 不丢各自位置。
@@ -11,7 +12,7 @@ struct StoreView: View {
     @ObservedObject var store = Store.shared
     @State private var kind: WorkKind = .novel
     @State private var novelSection = 0  // 0 排行榜 1 分类发现 2 猜你喜欢
-    @State private var dramaSection = 2  // 0 排行榜 1 分类 2 热门推荐
+    @State private var dramaSection = 0  // 0 筛选 1 排行榜 2 新剧
     @State private var mangaSection = 2  // 同上
 
     private var section: Binding<Int> {
@@ -52,8 +53,11 @@ struct StoreView: View {
     }
 
     private var sectionTitles: [String] {
-        kind == .novel ? ["排行榜", "分类发现", "猜你喜欢"]
-                       : ["排行榜", "分类", "热门推荐"]
+        switch kind {
+        case .novel: return ["排行榜", "分类发现", "猜你喜欢"]
+        case .drama: return ["筛选", "排行榜", "新剧"]
+        case .manga: return ["排行榜", "分类", "热门推荐"]
+        }
     }
 
     var body: some View {
@@ -273,9 +277,10 @@ struct NovelStoreView: View {
 }
 
 // MARK: 漫画 / 短剧书城
-/// section：0 排行榜 1 分类 2 热门推荐（胶囊在 StoreView 第一行）。
-/// 短剧：排行榜=核心 rank，分类=分类词核心 search，热门推荐=核心
-/// home forYou；漫画：排行榜=签名搜索热门词聚合，分类=分类词签名
+/// section 胶囊在 StoreView 第一行，与切换按钮一行。
+/// 短剧：0 筛选=核心 category.options/list 分类筛选，
+/// 1 排行榜=核心 rank，2 新剧=核心 rank 新剧榜；
+/// 漫画：0 排行榜=签名搜索热门词聚合，1 分类=分类词签名
 /// 搜索，热门推荐=签名 bookmall tab 9。第二行搜索框+搜索按钮，
 /// 搜索结果覆盖当前 section，清空关键词回到 section 列表。
 struct MediaStoreView: View {
@@ -285,6 +290,9 @@ struct MediaStoreView: View {
     @State private var keyword = ""
     @State private var searching = false
     @State private var categoryIndex = 0
+    @State private var dramaType = "all"
+    @State private var dramaFilter: API.DramaFilter?
+    @State private var dramaSelected: [String: String] = [:]
     @State private var works: [Work] = []
     @State private var loading = false
     @State private var error: String?
@@ -296,6 +304,13 @@ struct MediaStoreView: View {
     }
 
     private var sectionTitle: String {
+        if kind == .drama {
+            switch section {
+            case 0: return "筛选"
+            case 1: return "排行榜"
+            default: return "新剧"
+            }
+        }
         switch section {
         case 0: return "排行榜"
         case 1: return "分类 · \(categoryWords[categoryIndex])"
@@ -319,7 +334,11 @@ struct MediaStoreView: View {
                 }
                 .padding(.horizontal, 16)
 
-                if section == 1 && !searching {
+                if kind == .drama && section == 0 && !searching {
+                    dramaFilterChips
+                }
+
+                if kind == .manga && section == 1 && !searching {
                     ChipRow(items: categoryWords, selected: $categoryIndex)
                         .onChange(of: categoryIndex) { _ in
                             Task { await load() }
@@ -341,7 +360,7 @@ struct MediaStoreView: View {
                         .font(.subheadline).foregroundColor(.secondary)
                         .padding(.horizontal, 16)
                     WorkListView(works: works, grid: $grid,
-                                 ranked: section == 0 && !searching)
+                                 ranked: !searching && (kind == .drama ? section == 1 : section == 0))
                 }
             }
             .padding(.top, 4)
@@ -362,6 +381,67 @@ struct MediaStoreView: View {
         }
     }
 
+    /// 短剧筛选：类型行（全部/漫剧/真人剧/AI剧）+ 各筛选组一行，
+    /// 每组首个「全部」清除该组；点选即按 category.list 重新拉取
+    private var dramaFilterChips: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if let filter = dramaFilter {
+                filterChipRow(title: "类型",
+                              items: filter.types,
+                              selectedID: dramaType) { id in
+                    dramaType = id
+                    dramaFilter = nil
+                    dramaSelected = [:]
+                    Task { await load() }
+                }
+                ForEach(filter.groups) { group in
+                    filterChipRow(
+                        title: group.name,
+                        items: [API.DramaFilterOption(id: "", label: "全部")]
+                            + group.items,
+                        selectedID: dramaSelected[group.name] ?? "") { id in
+                        if id.isEmpty {
+                            dramaSelected.removeValue(forKey: group.name)
+                        } else {
+                            dramaSelected[group.name] = id
+                        }
+                        Task { await load() }
+                    }
+                }
+            }
+        }
+    }
+
+    private func filterChipRow(title: String,
+                               items: [API.DramaFilterOption],
+                               selectedID: String,
+                               pick: @escaping (String) -> Void) -> some View {
+        HStack(alignment: .center, spacing: 8) {
+            Text(title)
+                .font(.subheadline).foregroundColor(.secondary)
+                .lineLimit(1)
+                .frame(width: 56, alignment: .leading)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(items) { item in
+                        Button(item.label) { pick(item.id) }
+                            .font(.subheadline.weight(
+                                selectedID == item.id ? .semibold : .regular))
+                            .lineLimit(1)
+                            .padding(.horizontal, 14).padding(.vertical, 7)
+                            .background(selectedID == item.id
+                                        ? Color.accentColor
+                                        : Color.secondary.opacity(0.15),
+                                        in: Capsule())
+                            .foregroundColor(selectedID == item.id
+                                             ? .white : .primary)
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 16)
+    }
+
     /// 搜索态刷新重跑搜索，section 态刷新重跑当前 section
     private func reload() async {
         if searching { await search() } else { await load() }
@@ -370,22 +450,30 @@ struct MediaStoreView: View {
     private func load() async {
         loading = true; error = nil
         do {
-            switch section {
-            case 0:
-                if kind == .drama {
+            if kind == .drama {
+                switch section {
+                case 0:
+                    if dramaFilter == nil {
+                        dramaFilter = try await API.dramaFilterOptions(
+                            type: dramaType)
+                    }
+                    works = try await API.dramaFilterList(
+                        type: dramaType, selected: dramaSelected)
+                case 1:
                     works = try await API.dramaRank()
-                } else {
+                default:
+                    works = try await API.dramaNew()
+                }
+            } else {
+                switch section {
+                case 0:
                     works = try await API.mangaRank()
+                case 1:
+                    works = try await API.mangaCategory(
+                        categoryWords[categoryIndex])
+                default:
+                    works = try await API.mediaDiscovery(kind: kind)
                 }
-            case 1:
-                let word = categoryWords[categoryIndex]
-                if kind == .drama {
-                    works = try await API.dramaCategory(word)
-                } else {
-                    works = try await API.mangaCategory(word)
-                }
-            default:
-                works = try await API.mediaDiscovery(kind: kind)
             }
         } catch {
             self.error = error.localizedDescription

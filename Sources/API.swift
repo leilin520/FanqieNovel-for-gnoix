@@ -507,12 +507,77 @@ enum API {
         return try await dramaRank()
     }
 
-    /// 短剧分类：分类词走核心 search（category.options/list 形状
-    /// 复杂不用，分类词搜索是真实结果）
+    /// 短剧分类：分类词走核心 search（分类词搜索是真实结果）
     static func dramaCategory(_ word: String) async throws -> [Work] {
         let list = try await searchDrama(word)
         if list.isEmpty { throw Err.emptyResult }
         return list
+    }
+
+    /// 短剧筛选选项：核心 category.options {type}，types=全部/漫剧/
+    /// 真人剧/AI剧，groups 取首个榜单（推荐榜）的筛选组
+    /// （综合/时代背景/主题情节/角色设定…）。实测 2026-12-21 通。
+    struct DramaFilterOption: Identifiable, Hashable {
+        var id: String
+        var label: String
+    }
+    struct DramaFilterGroup: Identifiable {
+        var name: String
+        var items: [DramaFilterOption]
+        var id: String { name }
+    }
+    struct DramaFilter {
+        var types: [DramaFilterOption]
+        var groups: [DramaFilterGroup]
+    }
+
+    static func dramaFilterOptions(type: String) async throws -> DramaFilter {
+        let value = try await FanqieCore.shared.call(
+            "category.options", ["type": type])
+        guard let root = value as? [String: Any] else { throw Err.parse }
+        func options(_ raw: Any?) -> [DramaFilterOption] {
+            (raw as? [[String: Any]] ?? []).compactMap { d in
+                let id = str(d, ["id"])
+                let label = str(d, ["label"])
+                return id.isEmpty || label.isEmpty
+                    ? nil : DramaFilterOption(id: id, label: label)
+            }
+        }
+        let types = options(root["types"])
+        var groups: [DramaFilterGroup] = []
+        if let boards = root["boards"] as? [[String: Any]],
+           let first = boards.first,
+           let rawGroups = first["groups"] as? [[String: Any]] {
+            groups = rawGroups.compactMap { g in
+                let name = str(g, ["name"])
+                let items = options(g["items"])
+                return name.isEmpty || items.isEmpty
+                    ? nil : DramaFilterGroup(name: name, items: items)
+            }
+        }
+        if types.isEmpty && groups.isEmpty { throw Err.emptyResult }
+        return DramaFilter(types: types, groups: groups)
+    }
+
+    /// 短剧筛选列表：核心 category.list {type,board,selected}，
+    /// selected 为组名→选项 id；无筛选时即推荐榜数据。
+    static func dramaFilterList(type: String,
+                                selected: [String: String]) async throws -> [Work] {
+        let value = try await FanqieCore.shared.call(
+            "category.list",
+            ["type": type, "board": "", "offset": 0, "selected": selected])
+        guard let root = value as? [String: Any],
+              let items = root["items"] as? [[String: Any]] else {
+            throw Err.parse
+        }
+        let list = dramaWorks(items)
+        if list.isEmpty { throw Err.emptyResult }
+        return list
+    }
+
+    /// 短剧新剧：核心 rank 新剧榜 ranklist_new_rank_sc（实测有数据）
+    static func dramaNew() async throws -> [Work] {
+        try await dramaRank(board: "ranklist_new_rank_sc")
     }
 
     /// 递归收集签名/app 响应里的 book_data / series 数据。
