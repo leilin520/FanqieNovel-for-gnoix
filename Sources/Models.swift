@@ -70,6 +70,38 @@ struct ReaderSettings: Codable, Equatable {
     var footerLeft: String = "进度"
     var footerRight: String = "时间"
     var showStatusBar: Bool = false
+    // 己阅排版项（新增；旧存档缺字段走默认值，见下方容错解码）
+    var charSpacing: Double = 0.5
+    var indentChars: Double = 2.0
+    var fontWeightIndex: Int = 1        // 0 细 1 中 2 粗
+    var scriptIndex: Int = 0            // 0 原文 1 转简体 2 转繁体
+    var alignIndex: Int = 0             // 0 两端 1 靠左 2 居中 3 靠右
+    var separatorLines: Int = 0         // 段间分隔线 0 无 1/2/3 条
+    var smartParagraph: Bool = true
+    var mergeHardBreak: Bool = false
+    var targetParaLen: Int = 80         // 合并硬换行目标段长（字）
+    var punctuationRule: Bool = true    // 标点禁则
+    var justifyBlank: Bool = false      // 页末匀空白（滚动阅读匀入行距）
+    var marginTop: Double = 6
+    var marginBottom: Double = 0
+    var marginLeft: Double = 16
+    var marginRight: Double = 16
+    var titleAlignIndex: Int = 0        // 0 居中 1 靠左 2 靠右
+    var titleScale: Double = 1.4        // 标题字号倍率
+    var titleBottom: Double = 16        // 标题下距
+    var chapterTop: Double = 12         // 章前距
+    var chapterBottom: Double = 24      // 章后距
+    var headerMid: String = "无"
+    var footerMid: String = "电量 %"
+    var headerShow: String = "显示"      // 显示/隐藏/状态栏显示时隐藏
+    var footerShow: String = "显示"
+    var shareLayout: Bool = false       // 页脚三格跟随页眉
+    var textColorFollow: Bool = true    // 文字颜色跟随内容
+    var textColorIndex: Int = 0
+    var dividerOn: Bool = false
+    var dividerColorIndex: Int = 0      // 0 默认，其余自定义色板
+    var headerTopMargin: Double = 32    // 页眉上边距
+    var footerBottomMargin: Double = 12 // 页脚下边距
 }
 
 struct AppSettings: Codable, Equatable {
@@ -155,6 +187,14 @@ extension ReaderSettings {
     enum CodingKeys: String, CodingKey {
         case fontSize, lineSpacing, paragraphSpacing, pagePadding, bgIndex
         case headerLeft, headerRight, footerLeft, footerRight, showStatusBar
+        case charSpacing, indentChars, fontWeightIndex, scriptIndex, alignIndex
+        case separatorLines, smartParagraph, mergeHardBreak, targetParaLen
+        case punctuationRule, justifyBlank
+        case marginTop, marginBottom, marginLeft, marginRight
+        case titleAlignIndex, titleScale, titleBottom, chapterTop, chapterBottom
+        case headerMid, footerMid, headerShow, footerShow, shareLayout
+        case textColorFollow, textColorIndex, dividerOn, dividerColorIndex
+        case headerTopMargin, footerBottomMargin
     }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -169,6 +209,37 @@ extension ReaderSettings {
         footerLeft = try c.decodeIfPresent(String.self, forKey: .footerLeft) ?? d.footerLeft
         footerRight = try c.decodeIfPresent(String.self, forKey: .footerRight) ?? d.footerRight
         showStatusBar = try c.decodeIfPresent(Bool.self, forKey: .showStatusBar) ?? d.showStatusBar
+        charSpacing = try c.decodeIfPresent(Double.self, forKey: .charSpacing) ?? d.charSpacing
+        indentChars = try c.decodeIfPresent(Double.self, forKey: .indentChars) ?? d.indentChars
+        fontWeightIndex = try c.decodeIfPresent(Int.self, forKey: .fontWeightIndex) ?? d.fontWeightIndex
+        scriptIndex = try c.decodeIfPresent(Int.self, forKey: .scriptIndex) ?? d.scriptIndex
+        alignIndex = try c.decodeIfPresent(Int.self, forKey: .alignIndex) ?? d.alignIndex
+        separatorLines = try c.decodeIfPresent(Int.self, forKey: .separatorLines) ?? d.separatorLines
+        smartParagraph = try c.decodeIfPresent(Bool.self, forKey: .smartParagraph) ?? d.smartParagraph
+        mergeHardBreak = try c.decodeIfPresent(Bool.self, forKey: .mergeHardBreak) ?? d.mergeHardBreak
+        targetParaLen = try c.decodeIfPresent(Int.self, forKey: .targetParaLen) ?? d.targetParaLen
+        punctuationRule = try c.decodeIfPresent(Bool.self, forKey: .punctuationRule) ?? d.punctuationRule
+        justifyBlank = try c.decodeIfPresent(Bool.self, forKey: .justifyBlank) ?? d.justifyBlank
+        marginTop = try c.decodeIfPresent(Double.self, forKey: .marginTop) ?? d.marginTop
+        marginBottom = try c.decodeIfPresent(Double.self, forKey: .marginBottom) ?? d.marginBottom
+        marginLeft = try c.decodeIfPresent(Double.self, forKey: .marginLeft) ?? d.marginLeft
+        marginRight = try c.decodeIfPresent(Double.self, forKey: .marginRight) ?? d.marginRight
+        titleAlignIndex = try c.decodeIfPresent(Int.self, forKey: .titleAlignIndex) ?? d.titleAlignIndex
+        titleScale = try c.decodeIfPresent(Double.self, forKey: .titleScale) ?? d.titleScale
+        titleBottom = try c.decodeIfPresent(Double.self, forKey: .titleBottom) ?? d.titleBottom
+        chapterTop = try c.decodeIfPresent(Double.self, forKey: .chapterTop) ?? d.chapterTop
+        chapterBottom = try c.decodeIfPresent(Double.self, forKey: .chapterBottom) ?? d.chapterBottom
+        headerMid = try c.decodeIfPresent(String.self, forKey: .headerMid) ?? d.headerMid
+        footerMid = try c.decodeIfPresent(String.self, forKey: .footerMid) ?? d.footerMid
+        headerShow = try c.decodeIfPresent(String.self, forKey: .headerShow) ?? d.headerShow
+        footerShow = try c.decodeIfPresent(String.self, forKey: .footerShow) ?? d.footerShow
+        shareLayout = try c.decodeIfPresent(Bool.self, forKey: .shareLayout) ?? d.shareLayout
+        textColorFollow = try c.decodeIfPresent(Bool.self, forKey: .textColorFollow) ?? d.textColorFollow
+        textColorIndex = try c.decodeIfPresent(Int.self, forKey: .textColorIndex) ?? d.textColorIndex
+        dividerOn = try c.decodeIfPresent(Bool.self, forKey: .dividerOn) ?? d.dividerOn
+        dividerColorIndex = try c.decodeIfPresent(Int.self, forKey: .dividerColorIndex) ?? d.dividerColorIndex
+        headerTopMargin = try c.decodeIfPresent(Double.self, forKey: .headerTopMargin) ?? d.headerTopMargin
+        footerBottomMargin = try c.decodeIfPresent(Double.self, forKey: .footerBottomMargin) ?? d.footerBottomMargin
     }
 }
 

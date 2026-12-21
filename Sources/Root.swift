@@ -35,11 +35,60 @@ struct BackgroundPickerRow: View {
     }
 }
 
+/// 官方 app 图标样式自绘（纯展示）：白底圆角方，底部红色
+/// 番茄半圆带白色籽点，右上红色书签带。
+struct FanqieIcon: View {
+    var body: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 9).fill(Color.white)
+            GeometryReader { geo in
+                let w = geo.size.width
+                let h = geo.size.height
+                let s = w / 38
+                let red = Color(red: 0.98, green: 0.30, blue: 0.16)
+                ZStack {
+                    // 底部番茄半圆：圆心贴底边，只露上半
+                    Circle().fill(red)
+                        .frame(width: 34 * s, height: 34 * s)
+                        .position(x: w / 2, y: h)
+                    // 白色籽点
+                    ForEach(Array([(12.0, 29.0, -20.0), (19.0, 32.0, 0.0),
+                                   (26.0, 29.0, 20.0), (15.0, 34.5, -10.0),
+                                   (23.0, 34.5, 10.0)].enumerated()),
+                            id: \.offset) { _, seed in
+                        Ellipse().fill(Color.white.opacity(0.9))
+                            .frame(width: 2.2 * s, height: 3.6 * s)
+                            .rotationEffect(.degrees(seed.2))
+                            .position(x: seed.0 * s, y: seed.1 * s)
+                    }
+                    // 右上书签带（下端 V 形缺口）
+                    Path { p in
+                        p.move(to: CGPoint(x: 26 * s, y: 0))
+                        p.addLine(to: CGPoint(x: 33 * s, y: 0))
+                        p.addLine(to: CGPoint(x: 33 * s, y: 15 * s))
+                        p.addLine(to: CGPoint(x: 29.5 * s, y: 11.5 * s))
+                        p.addLine(to: CGPoint(x: 26 * s, y: 15 * s))
+                        p.closeSubpath()
+                    }
+                    .fill(Color(red: 0.90, green: 0.18, blue: 0.14))
+                }
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 9))
+            RoundedRectangle(cornerRadius: 9)
+                .stroke(Color.black.opacity(0.08), lineWidth: 0.5)
+        }
+        .frame(width: 38, height: 38)
+    }
+}
+
 /// 根视图：顶栏跟己阅插件版一样——左番茄图标（纯展示），
-/// 中间书架|书城胶囊，右边搜索+功能按钮。首页书架。
+/// 中间书架|书城胶囊；右边书架时搜索+功能按钮，书城时
+/// 图册/列表切换+刷新。首页书架。
 struct RootView: View {
     @ObservedObject var store = Store.shared
     @State private var selection = 0
+    @State private var storeKind: WorkKind = .novel
+    @State private var storeRefreshToken = 0
     @State private var showSearch = false
     @State private var showSettings = false
     @State private var showHistory = false
@@ -55,7 +104,8 @@ struct RootView: View {
                     if selection == 0 {
                         ShelfView()
                     } else {
-                        StoreView()
+                        StoreView(kind: $storeKind,
+                                  refreshToken: storeRefreshToken)
                     }
                 }
                 .navigationDestination(for: Work.self) { w in
@@ -113,23 +163,36 @@ struct RootView: View {
             let side = max(0, (inner - segmentWidth) / 2)
             HStack(spacing: 0) {
                 // 番茄小说图标（无效果，纯展示）
-                ZStack {
-                    Circle().fill(Color.red.opacity(0.9))
-                    Text("🍅").font(.system(size: 22))
-                }
-                .frame(width: 38, height: 38)
-                .frame(width: side, alignment: .leading)
-                .accessibilityLabel("番茄小说")
+                FanqieIcon()
+                    .frame(width: side, alignment: .leading)
+                    .accessibilityLabel("番茄小说")
                 segment
                     .frame(width: segmentWidth)
                 HStack(spacing: 4) {
-                    Button { showSearch = true } label: {
-                        Image(systemName: "magnifyingglass")
-                            .font(.system(size: 20, weight: .semibold))
-                            .frame(width: 32, height: 42)
+                    if selection == 1 {
+                        // 书城：图册/列表切换（按当前 kind）+ 刷新
+                        Button { toggleStoreGrid() } label: {
+                            Image(systemName: storeGrid
+                                  ? "list.bullet" : "square.grid.2x2")
+                                .font(.system(size: 20, weight: .semibold))
+                                .frame(width: 32, height: 42)
+                        }
+                        .accessibilityLabel(storeGrid ? "切换列表" : "切换图册")
+                        Button { storeRefreshToken += 1 } label: {
+                            Image(systemName: "arrow.clockwise")
+                                .font(.system(size: 20, weight: .semibold))
+                                .frame(width: 32, height: 42)
+                        }
+                        .accessibilityLabel("刷新")
+                    } else {
+                        Button { showSearch = true } label: {
+                            Image(systemName: "magnifyingglass")
+                                .font(.system(size: 20, weight: .semibold))
+                                .frame(width: 32, height: 42)
+                        }
+                        .accessibilityLabel("搜索小说")
+                        functionMenu
                     }
-                    .accessibilityLabel("搜索小说")
-                    functionMenu
                 }
                 .frame(width: side, alignment: .trailing)
             }
@@ -140,6 +203,24 @@ struct RootView: View {
         .background(.ultraThinMaterial, in: Capsule())
         .padding(.horizontal, 10)
         .padding(.top, 2)
+    }
+
+    /// 书城当前 kind 的图册/列表状态（导航栏切换按钮用）
+    private var storeGrid: Bool {
+        switch storeKind {
+        case .novel: return store.settings.storeGridNovel
+        case .drama: return store.settings.storeGridDrama
+        case .manga: return store.settings.storeGridManga
+        }
+    }
+
+    private func toggleStoreGrid() {
+        switch storeKind {
+        case .novel: store.settings.storeGridNovel.toggle()
+        case .drama: store.settings.storeGridDrama.toggle()
+        case .manga: store.settings.storeGridManga.toggle()
+        }
+        store.saveSettings()
     }
 
     private var segment: some View {
@@ -318,7 +399,7 @@ struct SettingsView: View {
                     Toggle("按最近阅读排序", isOn: $store.settings.sortRecent)
                 }
                 Section("关于") {
-                    Text("番茄小说 1.2.0（Gnoix 插件）")
+                    Text("番茄小说 1.3.0（Gnoix 插件）")
                     Text("开发灵感来自 POf-L/Fanqie-novel-Downloader（该仓库无许可证、源码未公开，本插件全部重写，未使用其代码与图标）。内容来自番茄小说接口，签名核心（lvguo-core，GPL-3.0）支持锁定章节全文阅读、漫画与短剧播放；接口可能被风控拦截。")
                         .font(.footnote).foregroundColor(.secondary)
                 }

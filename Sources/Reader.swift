@@ -1,7 +1,49 @@
 import SwiftUI
 import AVKit
+import Foundation
+import UIKit
 
-/// 阅读/播放容器：小说排版阅读、漫画图片、短剧 AVPlayer
+// MARK: 色板（文字自定义色 / 分隔线自定义色）
+private struct PaletteColor {
+    let name: String
+    let color: Color
+    let ui: UIColor
+}
+
+private let textPalette: [PaletteColor] = [
+    PaletteColor(name: "黑色", color: .black, ui: .black),
+    PaletteColor(name: "深灰", color: Color(red: 0.25, green: 0.25, blue: 0.25),
+                 ui: UIColor(red: 0.25, green: 0.25, blue: 0.25, alpha: 1)),
+    PaletteColor(name: "咖啡棕", color: Color(red: 0.42, green: 0.27, blue: 0.16),
+                 ui: UIColor(red: 0.42, green: 0.27, blue: 0.16, alpha: 1)),
+    PaletteColor(name: "藏青", color: Color(red: 0.10, green: 0.20, blue: 0.45),
+                 ui: UIColor(red: 0.10, green: 0.20, blue: 0.45, alpha: 1)),
+    PaletteColor(name: "墨绿", color: Color(red: 0.08, green: 0.35, blue: 0.25),
+                 ui: UIColor(red: 0.08, green: 0.35, blue: 0.25, alpha: 1)),
+    PaletteColor(name: "酒红", color: Color(red: 0.55, green: 0.12, blue: 0.18),
+                 ui: UIColor(red: 0.55, green: 0.12, blue: 0.18, alpha: 1)),
+    PaletteColor(name: "白色", color: .white, ui: .white),
+]
+
+// 分隔线颜色：0 = 默认（跟随文字色淡化），其余为自定义色板
+private let dividerPalette: [PaletteColor] = [
+    PaletteColor(name: "默认", color: .secondary, ui: .secondaryLabel),
+    PaletteColor(name: "灰色", color: .gray, ui: .gray),
+    PaletteColor(name: "棕色", color: Color(red: 0.55, green: 0.38, blue: 0.22),
+                 ui: UIColor(red: 0.55, green: 0.38, blue: 0.22, alpha: 1)),
+    PaletteColor(name: "蓝色", color: .blue, ui: .blue),
+    PaletteColor(name: "绿色", color: .green, ui: .green),
+    PaletteColor(name: "红色", color: .red, ui: .red),
+    PaletteColor(name: "白色", color: .white, ui: .white),
+]
+
+private func clamped<T>(_ v: T, _ lo: T, _ hi: T) -> T where T: Comparable {
+    max(lo, min(v, hi))
+}
+
+/// 阅读/播放容器：小说排版阅读、漫画图片、短剧 AVPlayer。
+/// VStack 布局：顶栏/内容/底栏互不重叠，chrome 隐藏时内容占满；
+/// 背景图只做 .background backdrop（ignoresSafeArea），不参与布局。
 struct ReaderView: View {
     let work: Work
     let chapters: [Chapter]
@@ -18,65 +60,42 @@ struct ReaderView: View {
         _current = State(initialValue: start)
     }
 
+    /// 状态栏实际是否显示（常显开关开，或 chrome 显示时）
+    private var statusBarVisible: Bool {
+        store.settings.reader.showStatusBar || showChrome
+    }
+
     var body: some View {
-        ZStack {
-            BackgroundLayer(image: store.readerBg,
-                            veil: store.settings.readerVeil)
-                .ignoresSafeArea()
+        VStack(spacing: 0) {
+            if showChrome {
+                topBar
+            }
             Group {
                 switch work.kind {
                 case .novel:
-                    NovelReader(work: work, chapter: current)
+                    NovelReader(work: work, chapter: current,
+                                total: chapters.count,
+                                statusBarVisible: statusBarVisible)
                 case .manga:
                     MangaReader(work: work, chapter: current)
                 case .drama:
                     DramaPlayer(work: work, chapter: current)
                 }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .contentShape(Rectangle())
+            .onTapGesture { withAnimation { showChrome.toggle() } }
             if showChrome {
-                VStack {
-                    HStack {
-                        Button { dismiss() } label: {
-                            Image(systemName: "chevron.left")
-                                .font(.body.weight(.semibold))
-                                .frame(width: 40, height: 40)
-                        }
-                        Text(current.title).lineLimit(1)
-                            .font(.subheadline.weight(.medium))
-                        Spacer()
-                        if work.kind == .novel {
-                            Button { showSettings = true } label: {
-                                Image(systemName: "textformat.size")
-                                    .frame(width: 40, height: 40)
-                            }
-                        }
-                    }
-                    .padding(.horizontal, 8)
-                    .background(.ultraThinMaterial)
-                    Spacer()
-                    HStack {
-                        Button("上一\(work.kind == .drama ? "集" : "章")") {
-                            step(-1)
-                        }
-                        .disabled(current.index <= 0)
-                        Spacer()
-                        Button("目录") { showToc = true }
-                        Spacer()
-                        Text("\(current.index + 1)/\(chapters.count)")
-                            .font(.caption).foregroundColor(.secondary)
-                        Spacer()
-                        Button("下一\(work.kind == .drama ? "集" : "章")") {
-                            step(1)
-                        }
-                        .disabled(current.index >= chapters.count - 1)
-                    }
-                    .padding(.horizontal, 20).padding(.vertical, 10)
-                    .background(.ultraThinMaterial)
-                }
+                bottomBar
             }
         }
-        .statusBar(hidden: !store.settings.reader.showStatusBar && !showChrome)
-        .onTapGesture { withAnimation { showChrome.toggle() } }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background {
+            BackgroundLayer(image: store.readerBg,
+                            veil: store.settings.readerVeil)
+                .ignoresSafeArea()
+        }
+        .statusBar(hidden: !statusBarVisible)
         .sheet(isPresented: $showSettings) { ReaderSettingsView() }
         .sheet(isPresented: $showToc) {
             NavigationStack {
@@ -107,6 +126,48 @@ struct ReaderView: View {
         }
     }
 
+    private var topBar: some View {
+        HStack {
+            Button { dismiss() } label: {
+                Image(systemName: "chevron.left")
+                    .font(.body.weight(.semibold))
+                    .frame(width: 40, height: 40)
+            }
+            Text(current.title).lineLimit(1)
+                .font(.subheadline.weight(.medium))
+            Spacer()
+            if work.kind == .novel {
+                Button { showSettings = true } label: {
+                    Image(systemName: "textformat.size")
+                        .frame(width: 40, height: 40)
+                }
+            }
+        }
+        .padding(.horizontal, 8)
+        .background(.ultraThinMaterial)
+    }
+
+    private var bottomBar: some View {
+        HStack {
+            Button("上一\(work.kind == .drama ? "集" : "章")") {
+                step(-1)
+            }
+            .disabled(current.index <= 0)
+            Spacer()
+            Button("目录") { showToc = true }
+            Spacer()
+            Text("\(current.index + 1)/\(chapters.count)")
+                .font(.caption).foregroundColor(.secondary)
+            Spacer()
+            Button("下一\(work.kind == .drama ? "集" : "章")") {
+                step(1)
+            }
+            .disabled(current.index >= chapters.count - 1)
+        }
+        .padding(.horizontal, 20).padding(.vertical, 10)
+        .background(.ultraThinMaterial)
+    }
+
     private func step(_ d: Int) {
         let i = current.index + d
         guard chapters.indices.contains(i) else { return }
@@ -114,16 +175,24 @@ struct ReaderView: View {
     }
 }
 
-// MARK: 小说阅读（排版跟己阅：字号/行距/段距/边距/背景/页眉页脚）
+// MARK: 小说阅读（排版补齐己阅项，全部实际生效）
 struct NovelReader: View {
     let work: Work
     let chapter: Chapter
+    let total: Int
+    let statusBarVisible: Bool
     @ObservedObject var store = Store.shared
     @State private var text = ""
     @State private var title = ""
     @State private var locked = false
     @State private var error: String?
     @State private var loading = true
+    // 段落处理管线结果（缓存，避免滚动刷新时反复处理全文）
+    @State private var paras: [String] = []
+    @State private var displayTitle = ""
+    // 本章滚动进度 0...1（页眉页脚「章节进度」）
+    @State private var chapterFraction: Double = 0
+    @State private var viewportHeight: CGFloat = 0
 
     private var rs: ReaderSettings { store.settings.reader }
     private var bgColors: [Color] {
@@ -132,80 +201,332 @@ struct NovelReader: View {
          Color(red: 0.16, green: 0.16, blue: 0.18)]
     }
 
-    var body: some View {
-        ZStack {
+    // 文字颜色：跟随内容（无背景图按底色定字色，有背景图跟随系统）或自定义色板
+    private var textUIColor: UIColor {
+        if rs.textColorFollow {
             if store.readerBg == nil {
-                bgColors[max(0, min(rs.bgIndex, bgColors.count - 1))]
-                    .ignoresSafeArea()
+                return rs.bgIndex == 3 ? .white : .black
             }
-            if loading {
-                ProgressView()
-            } else if let error {
-                LoadStateView(message: error) { Task { await load() } }
-            } else {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 0) {
-                        headerFooter(left: rs.headerLeft, right: rs.headerRight)
-                        Text(title.isEmpty ? chapter.title : title)
-                            .font(.title3.weight(.bold))
-                            .padding(.vertical, 14)
-                        ForEach(Array(text.split(separator: "\n").enumerated()),
-                                id: \.offset) { _, para in
-                            Text(String(para))
-                                .font(.system(size: rs.fontSize))
-                                .lineSpacing(rs.lineSpacing)
-                                .padding(.bottom, rs.paragraphSpacing)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                        if locked {
-                            Text("本章全文暂时没取到，先显示试读预览，稍后重试可读全文。")
-                                .font(.footnote).foregroundColor(.secondary)
-                                .padding(.top, 16)
-                        }
-                        headerFooter(left: rs.footerLeft, right: rs.footerRight)
-                            .padding(.top, 20)
-                    }
-                    .padding(.horizontal, rs.pagePadding)
-                    .padding(.vertical, 60)
-                    // 无背景图时底色固定，字色按底色定，深色模式不白字白底；
-                    // 有背景图时 veil 已按模式罩黑/白，字色跟随系统
-                    .foregroundColor(store.readerBg == nil
-                                     ? (rs.bgIndex == 3 ? .white : .black)
-                                     : .primary)
-                }
-                .id(chapter.id)
+            return .label
+        }
+        return textPalette[clamped(rs.textColorIndex, 0, textPalette.count - 1)].ui
+    }
+    private var textColor: Color { Color(uiColor: textUIColor) }
+    private var textColorKey: String {
+        rs.textColorFollow
+            ? "follow-\(rs.bgIndex)-\(store.readerBg == nil)"
+            : "custom-\(rs.textColorIndex)"
+    }
+    private var dividerColor: Color {
+        let i = clamped(rs.dividerColorIndex, 0, dividerPalette.count - 1)
+        return i == 0 ? textColor.opacity(0.35) : dividerPalette[i].color
+    }
+    /// 段间分隔线实际条数（开关关 = 无）
+    private var separatorCount: Int {
+        rs.dividerOn ? clamped(rs.separatorLines, 0, 3) : 0
+    }
+    /// 页末匀空白：滚动阅读没有页末，空白匀入行距（+2pt）
+    private var effectiveLineSpacing: Double {
+        rs.lineSpacing + (rs.justifyBlank ? 2 : 0)
+    }
+
+    private func headerFooterVisible(_ mode: String) -> Bool {
+        switch mode {
+        case "隐藏": return false
+        case "状态栏显示时隐藏": return !statusBarVisible
+        default: return true
+        }
+    }
+    private var footerKeys: (String, String, String) {
+        // 共享布局：页脚三格跟随页眉
+        rs.shareLayout
+            ? (rs.headerLeft, rs.headerMid, rs.headerRight)
+            : (rs.footerLeft, rs.footerMid, rs.footerRight)
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if headerFooterVisible(rs.headerShow) {
+                HeaderFooterRow(left: rs.headerLeft, mid: rs.headerMid,
+                                right: rs.headerRight,
+                                book: work.title, chapterTitle: chapter.title,
+                                index: chapter.index, total: total,
+                                chapterFraction: chapterFraction,
+                                color: textColor.opacity(0.65))
+                    .padding(.top, rs.headerTopMargin)
+                    .padding(.leading, rs.marginLeft)
+                    .padding(.trailing, rs.marginRight)
+                    .padding(.bottom, 4)
+            }
+            content
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            if headerFooterVisible(rs.footerShow) {
+                HeaderFooterRow(left: footerKeys.0, mid: footerKeys.1,
+                                right: footerKeys.2,
+                                book: work.title, chapterTitle: chapter.title,
+                                index: chapter.index, total: total,
+                                chapterFraction: chapterFraction,
+                                color: textColor.opacity(0.65))
+                    .padding(.top, 4)
+                    .padding(.leading, rs.marginLeft)
+                    .padding(.trailing, rs.marginRight)
+                    .padding(.bottom, rs.footerBottomMargin)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .foregroundColor(textColor)
+        .background {
+            // 无背景图时底色铺满（含安全区）；有背景图时透明，露出 ReaderView 的 backdrop
+            if store.readerBg == nil {
+                bgColors[clamped(rs.bgIndex, 0, bgColors.count - 1)]
+                    .ignoresSafeArea()
             }
         }
         .task(id: chapter.id) { await load() }
+        .onChange(of: rs) { _ in reprocess() }
+        .onAppear { UIDevice.current.isBatteryMonitoringEnabled = true }
     }
 
-    private func headerFooter(left: String, right: String) -> some View {
-        HStack {
-            Text(value(left)).font(.caption).foregroundColor(.secondary)
-            Spacer()
-            Text(value(right)).font(.caption).foregroundColor(.secondary)
+    @ViewBuilder
+    private var content: some View {
+        if loading {
+            ProgressView()
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if let error {
+            LoadStateView(message: error) { Task { await load() } }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 0) {
+                    // 章前距 + 上边距
+                    Color.clear.frame(height: rs.chapterTop + rs.marginTop)
+                    Text(displayTitle)
+                        .font(.system(size: rs.fontSize * rs.titleScale,
+                                      weight: .bold))
+                        .kerning(rs.charSpacing)
+                        .multilineTextAlignment(titleTextAlignment)
+                        .frame(maxWidth: .infinity,
+                               alignment: titleFrameAlignment)
+                        .padding(.bottom, rs.titleBottom)
+                    ForEach(Array(paras.enumerated()), id: \.offset) { idx, para in
+                        VStack(alignment: .leading, spacing: 0) {
+                            ParaLabel(text: para,
+                                      fontSize: rs.fontSize,
+                                      weightIndex: rs.fontWeightIndex,
+                                      kerning: rs.charSpacing,
+                                      lineSpacing: effectiveLineSpacing,
+                                      alignIndex: rs.alignIndex,
+                                      indentChars: rs.indentChars,
+                                      uiColor: textUIColor,
+                                      colorKey: textColorKey)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            if idx < paras.count - 1 {
+                                if separatorCount > 0 {
+                                    VStack(spacing: 3) {
+                                        ForEach(0..<separatorCount, id: \.self) { _ in
+                                            Rectangle()
+                                                .fill(dividerColor)
+                                                .frame(height: 0.5)
+                                        }
+                                    }
+                                    .padding(.vertical,
+                                             max(2, rs.paragraphSpacing / 2))
+                                } else {
+                                    Color.clear.frame(height: rs.paragraphSpacing)
+                                }
+                            }
+                        }
+                    }
+                    if locked {
+                        Text("本章全文暂时没取到，先显示试读预览，稍后重试可读全文。")
+                            .font(.footnote).foregroundColor(.secondary)
+                            .padding(.top, 16)
+                    }
+                    // 章后距 + 下边距
+                    Color.clear.frame(height: rs.chapterBottom + rs.marginBottom)
+                }
+                .padding(.leading, rs.marginLeft)
+                .padding(.trailing, rs.marginRight)
+                .background {
+                    GeometryReader { geo in
+                        Color.clear.preference(
+                            key: ScrollMetricsKey.self,
+                            value: ScrollMetrics(
+                                minY: geo.frame(in: .named("novelScroll")).minY,
+                                height: geo.size.height))
+                    }
+                }
+            }
+            .coordinateSpace(name: "novelScroll")
+            .background {
+                GeometryReader { geo in
+                    Color.clear.preference(key: ViewportHeightKey.self,
+                                           value: geo.size.height)
+                }
+            }
+            .onPreferenceChange(ViewportHeightKey.self) { h in
+                viewportHeight = h
+            }
+            .onPreferenceChange(ScrollMetricsKey.self) { m in
+                let range = m.height - viewportHeight
+                let f = range > 1 ? clamped(Double(-m.minY / range), 0, 1) : 0
+                // 节流：变化够大才刷新，避免滚动时整页重绘
+                if abs(f - chapterFraction) > 0.005 {
+                    chapterFraction = f
+                }
+            }
+            .id(chapter.id)
         }
     }
 
-    private func value(_ key: String) -> String {
-        switch key {
-        case "书名": return work.title
-        case "章节": return chapter.title
-        case "进度": return "\(chapter.index + 1) 章"
-        case "时间":
-            let f = DateFormatter(); f.dateFormat = "HH:mm"
-            return f.string(from: Date())
-        default: return ""
+    private var titleTextAlignment: TextAlignment {
+        switch rs.titleAlignIndex {
+        case 1: return .leading
+        case 2: return .trailing
+        default: return .center
+        }
+    }
+    private var titleFrameAlignment: Alignment {
+        switch rs.titleAlignIndex {
+        case 1: return .leading
+        case 2: return .trailing
+        default: return .center
+        }
+    }
+
+    // MARK: 段落处理管线
+    private func reprocess() {
+        displayTitle = convertScript(title.isEmpty ? chapter.title : title)
+        paras = process(text)
+    }
+
+    private func process(_ raw: String) -> [String] {
+        let s = convertScript(raw)
+        var lines = s.components(separatedBy: "\n")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        if rs.mergeHardBreak {
+            lines = mergeHardBreaks(lines)
+        }
+        if rs.smartParagraph {
+            lines = lines.flatMap { splitLong($0) }
+        }
+        if rs.punctuationRule {
+            lines = applyPunctuationRule(lines)
+        }
+        return lines
+    }
+
+    /// 简繁转换（CFStringTransform：Hans-Hant / Hant-Hans）
+    private func convertScript(_ s: String) -> String {
+        guard !s.isEmpty else { return s }
+        let id: String
+        switch rs.scriptIndex {
+        case 1: id = "Hant-Hans"
+        case 2: id = "Hans-Hant"
+        default: return s
+        }
+        let ms = NSMutableString(string: s)
+        CFStringTransform(ms, nil, id as CFString, false)
+        return ms as String
+    }
+
+    /// 合并硬换行：短行拼到目标段长；已成段（句末标点且够半长）不硬拼
+    private func mergeHardBreaks(_ lines: [String]) -> [String] {
+        let target = max(20, rs.targetParaLen)
+        let terminal: Set<Character> = ["。", "！", "？", "…", "」", "』", "”"]
+        var out: [String] = []
+        var buf = ""
+        for line in lines {
+            buf += line
+            let ended = line.last.map { terminal.contains($0) } ?? false
+            if buf.count >= target || (ended && buf.count * 2 >= target) {
+                out.append(buf)
+                buf = ""
+            }
+        }
+        if !buf.isEmpty { out.append(buf) }
+        return out
+    }
+
+    /// 智能分段：超长段在句末标点处切开（合并模式下阈值放宽，避免刚拼好又切碎）
+    private func splitLong(_ para: String) -> [String] {
+        let limit = rs.mergeHardBreak ? max(rs.targetParaLen * 2, 160) : 200
+        guard para.count > limit else { return [para] }
+        let sentenceEnd: Set<Character> = ["。", "！", "？", "；", "…"]
+        var out: [String] = []
+        var rest = para
+        while rest.count > limit {
+            let chars = Array(rest)
+            var cut = limit
+            var i = min(limit, chars.count - 1)
+            while i >= limit / 2 {
+                if sentenceEnd.contains(chars[i]) {
+                    cut = i + 1
+                    break
+                }
+                i -= 1
+            }
+            let head = String(chars[0..<cut])
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !head.isEmpty { out.append(head) }
+            rest = String(chars[cut...])
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if !rest.isEmpty { out.append(rest) }
+        return out
+    }
+
+    /// 标点禁则：段首闭合标点并回上一段、段末开启标点移到下一段；
+    /// 行内用 word joiner 禁止在闭合标点前/开启标点后断行（行首不出现标点）
+    private func applyPunctuationRule(_ parasIn: [String]) -> [String] {
+        let closing: Set<Character> = ["，", "。", "！", "？", "；", "：", "、",
+                                       "）", "】", "》", "」", "』", "”", "’",
+                                       "…", "·", "％", "%"]
+        let opening: Set<Character> = ["（", "【", "《", "「", "『", "“", "‘"]
+        var paras = parasIn
+        // 段首闭合标点并回上一段
+        var merged: [String] = []
+        for var p in paras {
+            while let first = p.first, closing.contains(first), !merged.isEmpty {
+                merged[merged.count - 1].append(first)
+                p.removeFirst()
+            }
+            if !p.isEmpty { merged.append(p) }
+        }
+        paras = merged
+        // 段末开启标点移到下一段段首
+        if paras.count > 1 {
+            for i in 0..<(paras.count - 1) {
+                while let last = paras[i].last, opening.contains(last) {
+                    paras[i].removeLast()
+                    paras[i + 1] = String(last) + paras[i + 1]
+                }
+            }
+            paras = paras.filter { !$0.isEmpty }
+        }
+        // 行内禁则：word joiner（U+2060）禁止相邻断行
+        return paras.map { p in
+            var out = ""
+            out.reserveCapacity(p.count + 8)
+            for (idx, ch) in p.enumerated() {
+                if idx > 0 && closing.contains(ch) { out.append("\u{2060}") }
+                out.append(ch)
+                if opening.contains(ch) { out.append("\u{2060}") }
+            }
+            return out
         }
     }
 
     private func load() async {
         loading = true; error = nil
+        paras = []; displayTitle = ""; chapterFraction = 0
         do {
             let r = try await API.novelContent(itemId: chapter.id,
                                                bookId: work.id)
             // 签名核心取到全文时 locked=false；只有回退 SSR 预览才提示
             title = r.title; text = r.text; locked = r.locked
+            reprocess()
         } catch {
             self.error = error.localizedDescription
         }
@@ -213,17 +534,241 @@ struct NovelReader: View {
     }
 }
 
+// MARK: 滚动进度测量
+private struct ScrollMetrics: Equatable {
+    var minY: CGFloat = 0
+    var height: CGFloat = 0
+}
+
+private struct ScrollMetricsKey: PreferenceKey {
+    static var defaultValue = ScrollMetrics()
+    static func reduce(value: inout ScrollMetrics, nextValue: () -> ScrollMetrics) {
+        value = nextValue()
+    }
+}
+
+private struct ViewportHeightKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = nextValue()
+    }
+}
+
+// MARK: 页眉/页脚三格（左/中/右）
+struct HeaderFooterRow: View {
+    let left: String
+    let mid: String
+    let right: String
+    let book: String
+    let chapterTitle: String
+    let index: Int
+    let total: Int
+    let chapterFraction: Double
+    let color: Color
+
+    var body: some View {
+        // 周期刷新时间/电量
+        TimelineView(.periodic(from: Date(), by: 30)) { _ in
+            HStack(spacing: 8) {
+                cell(left, .leading)
+                cell(mid, .center)
+                cell(right, .trailing)
+            }
+            .font(.caption)
+            .foregroundColor(color)
+        }
+        .onAppear { UIDevice.current.isBatteryMonitoringEnabled = true }
+    }
+
+    private func cell(_ key: String, _ alignment: Alignment) -> some View {
+        Text(value(key))
+            .lineLimit(1)
+            .frame(maxWidth: .infinity, alignment: alignment)
+    }
+
+    private func value(_ key: String) -> String {
+        switch key {
+        case "书名": return book
+        case "章节": return chapterTitle
+        case "进度":
+            guard total > 0 else { return "" }
+            return String(format: "%.1f%%",
+                          Double(index + 1) / Double(total) * 100)
+        case "页数":
+            return total > 0 ? "\(index + 1)/\(total)" : ""
+        case "章节进度":
+            return String(format: "%.0f%%", chapterFraction * 100)
+        case "时间":
+            let f = DateFormatter(); f.dateFormat = "HH:mm"
+            return f.string(from: Date())
+        case "电量 %", "电量%":
+            let level = UIDevice.current.batteryLevel
+            return level >= 0 ? "\(Int((level * 100).rounded()))%" : "--%"
+        default: return ""
+        }
+    }
+}
+
+// MARK: 段落标签（UILabel 承载 NSParagraphStyle：两端对齐/首行缩进/字间距/字重/行距）
+struct ParaLabel: UIViewRepresentable {
+    let text: String
+    let fontSize: Double
+    let weightIndex: Int
+    let kerning: Double
+    let lineSpacing: Double
+    let alignIndex: Int
+    let indentChars: Double
+    let uiColor: UIColor
+    let colorKey: String
+
+    final class Coordinator {
+        var lastKey = ""
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeUIView(context: Context) -> UILabel {
+        let label = UILabel()
+        label.numberOfLines = 0
+        label.lineBreakMode = .byWordWrapping
+        label.backgroundColor = .clear
+        label.attributedText = attributed()
+        context.coordinator.lastKey = key
+        return label
+    }
+
+    func updateUIView(_ label: UILabel, context: Context) {
+        // 内容/排版没变就不重设，避免滚动刷新时全章重排
+        guard context.coordinator.lastKey != key else { return }
+        context.coordinator.lastKey = key
+        label.attributedText = attributed()
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: UILabel,
+                      context: Context) -> CGSize? {
+        let width = proposal.width ?? uiView.bounds.width
+        guard width > 0 else {
+            return CGSize(width: 0, height: fontSize)
+        }
+        let size = uiView.sizeThatFits(
+            CGSize(width: width, height: CGFloat.greatestFiniteMagnitude))
+        return CGSize(width: width, height: ceil(size.height))
+    }
+
+    private var key: String {
+        "\(text)|\(fontSize)|\(weightIndex)|\(kerning)|\(lineSpacing)"
+            + "|\(alignIndex)|\(indentChars)|\(colorKey)"
+    }
+
+    private func attributed() -> NSAttributedString {
+        let weights: [UIFont.Weight] = [.light, .regular, .bold]
+        let aligns: [NSTextAlignment] = [.justified, .left, .center, .right]
+        let style = NSMutableParagraphStyle()
+        style.alignment = aligns[clamped(alignIndex, 0, aligns.count - 1)]
+        style.lineSpacing = CGFloat(lineSpacing)
+        style.lineBreakMode = .byWordWrapping
+        // 首行缩进（字数 × 字号）
+        style.firstLineHeadIndent = CGFloat(indentChars * fontSize)
+        style.headIndent = 0
+        return NSAttributedString(string: text, attributes: [
+            .font: UIFont.systemFont(
+                ofSize: CGFloat(fontSize),
+                weight: weights[clamped(weightIndex, 0, weights.count - 1)]),
+            .kern: NSNumber(value: kerning),
+            .foregroundColor: uiColor,
+            .paragraphStyle: style,
+        ])
+    }
+}
+
+// MARK: 阅读设置（界面页：间距/文字/段落处理/页边距/章节标题/背景/页眉页脚）
 struct ReaderSettingsView: View {
     @ObservedObject var store = Store.shared
+    @Environment(\.dismiss) private var dismiss
+
+    private let slotOptions = ["书名", "章节", "进度", "时间", "电量 %",
+                               "页数", "章节进度", "无"]
+    private let showOptions = ["显示", "隐藏", "状态栏显示时隐藏"]
+
     var body: some View {
         NavigationStack {
             Form {
-                Section("排版") {
+                Section {
                     slider("字号", $store.settings.reader.fontSize, 14...28, "%.0f")
+                    slider("字间距", $store.settings.reader.charSpacing,
+                           0...3, "%.1f", step: 0.1)
                     slider("行距", $store.settings.reader.lineSpacing, 2...20, "%.0f")
-                    slider("段距", $store.settings.reader.paragraphSpacing, 0...24, "%.0f")
-                    slider("页边距", $store.settings.reader.pagePadding, 8...40, "%.0f")
+                    slider("段间距", $store.settings.reader.paragraphSpacing,
+                           0...24, "%.0f")
+                    Toggle("页末匀空白", isOn: $store.settings.reader.justifyBlank)
+                } header: {
+                    Text("间距")
+                } footer: {
+                    Text("滚动阅读没有页末，页末匀空白开启后空白匀入行距（行距 +2）。")
                 }
+
+                Section("文字") {
+                    slider("首行缩进（字）", $store.settings.reader.indentChars,
+                           0...4, "%.1f", step: 0.5)
+                    segmented("字重", $store.settings.reader.fontWeightIndex,
+                              ["细", "中", "粗"])
+                    segmented("简繁", $store.settings.reader.scriptIndex,
+                              ["原文", "转简体", "转繁体"])
+                    segmented("对齐", $store.settings.reader.alignIndex,
+                              ["两端", "靠左", "居中", "靠右"])
+                    segmented("段间分隔线", separatorBinding,
+                              ["无", "1条", "2条", "3条"])
+                    Toggle("文字颜色跟随内容",
+                           isOn: $store.settings.reader.textColorFollow)
+                    if !store.settings.reader.textColorFollow {
+                        Picker("文字颜色",
+                               selection: $store.settings.reader.textColorIndex) {
+                            ForEach(Array(textPalette.enumerated()),
+                                    id: \.offset) { i, p in
+                                Text(p.name).tag(i)
+                            }
+                        }
+                    }
+                    Toggle("分隔线", isOn: $store.settings.reader.dividerOn)
+                    Picker("分隔线颜色",
+                           selection: $store.settings.reader.dividerColorIndex) {
+                        ForEach(Array(dividerPalette.enumerated()),
+                                id: \.offset) { i, p in
+                            Text(p.name).tag(i)
+                        }
+                    }
+                    .disabled(!store.settings.reader.dividerOn)
+                }
+
+                Section("段落处理") {
+                    Toggle("智能分段", isOn: $store.settings.reader.smartParagraph)
+                    Toggle("合并硬换行", isOn: $store.settings.reader.mergeHardBreak)
+                    segmentedValues("目标段长（字）",
+                                    $store.settings.reader.targetParaLen,
+                                    [60, 80, 100, 120])
+                        .disabled(!store.settings.reader.mergeHardBreak)
+                    Toggle("标点禁则", isOn: $store.settings.reader.punctuationRule)
+                }
+
+                Section("页边距") {
+                    slider("上边距", $store.settings.reader.marginTop, 0...40, "%.0f")
+                    slider("下边距", $store.settings.reader.marginBottom, 0...40, "%.0f")
+                    slider("左边距", $store.settings.reader.marginLeft, 0...40, "%.0f")
+                    slider("右边距", $store.settings.reader.marginRight, 0...40, "%.0f")
+                }
+
+                Section("章节标题") {
+                    segmented("对齐", $store.settings.reader.titleAlignIndex,
+                              ["居中", "靠左", "靠右"])
+                    slider("标题字号倍率", $store.settings.reader.titleScale,
+                           1...2, "%.1f", step: 0.1)
+                    slider("标题下距", $store.settings.reader.titleBottom,
+                           0...40, "%.0f")
+                    slider("章前距", $store.settings.reader.chapterTop, 0...60, "%.0f")
+                    slider("章后距", $store.settings.reader.chapterBottom,
+                           0...60, "%.0f")
+                }
+
                 Section("背景") {
                     Picker("背景色", selection: $store.settings.reader.bgIndex) {
                         Text("白色").tag(0)
@@ -232,45 +777,118 @@ struct ReaderSettingsView: View {
                         Text("夜间").tag(3)
                     }
                     BackgroundPickerRow(title: "阅读背景图", reader: true)
-                    slider("背景罩浓度", $store.settings.readerVeil, 0...1, "%.2f")
+                    slider("背景罩浓度", $store.settings.readerVeil,
+                           0...1, "%.2f", step: 0.01)
                 }
-                Section("页眉页脚") {
-                    picker("页眉左", $store.settings.reader.headerLeft)
-                    picker("页眉右", $store.settings.reader.headerRight)
-                    picker("页脚左", $store.settings.reader.footerLeft)
-                    picker("页脚右", $store.settings.reader.footerRight)
-                    Toggle("系统状态栏常显",
-                           isOn: $store.settings.reader.showStatusBar)
+
+                Section {
+                    Toggle("系统状态栏", isOn: $store.settings.reader.showStatusBar)
+                    picker("页眉显示", $store.settings.reader.headerShow,
+                           showOptions)
+                    picker("页眉左", $store.settings.reader.headerLeft, slotOptions)
+                    picker("页眉中", $store.settings.reader.headerMid, slotOptions)
+                    picker("页眉右", $store.settings.reader.headerRight, slotOptions)
+                    picker("页脚显示", $store.settings.reader.footerShow,
+                           showOptions)
+                    Toggle("共享布局", isOn: $store.settings.reader.shareLayout)
+                    picker("页脚左", $store.settings.reader.footerLeft, slotOptions)
+                        .disabled(store.settings.reader.shareLayout)
+                    picker("页脚中", $store.settings.reader.footerMid, slotOptions)
+                        .disabled(store.settings.reader.shareLayout)
+                    picker("页脚右", $store.settings.reader.footerRight, slotOptions)
+                        .disabled(store.settings.reader.shareLayout)
+                    slider("页眉上边距", $store.settings.reader.headerTopMargin,
+                           0...80, "%.0f")
+                    slider("页脚下边距", $store.settings.reader.footerBottomMargin,
+                           0...60, "%.0f")
+                } header: {
+                    Text("页眉页脚")
+                } footer: {
+                    Text("共享布局开启后，页脚左/中/右跟随页眉三格。")
+                }
+
+                Section {
+                    Button("恢复默认设置", role: .destructive) {
+                        store.settings.reader = ReaderSettings()
+                        store.saveSettings()
+                    }
                 }
             }
-            .navigationTitle("阅读排版")
+            .navigationTitle("界面")
             .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { dismiss() }
+                }
+            }
             .onChange(of: store.settings) { _ in store.saveSettings() }
             .onDisappear { store.saveSettings() }
         }
     }
 
+    /// 选了分隔线条数自动打开分隔线开关，避免选了不显示
+    private var separatorBinding: Binding<Int> {
+        Binding(
+            get: { store.settings.reader.separatorLines },
+            set: { v in
+                store.settings.reader.separatorLines = v
+                if v > 0 { store.settings.reader.dividerOn = true }
+            })
+    }
+
     private func slider(_ title: String, _ v: Binding<Double>,
-                        _ range: ClosedRange<Double>, _ fmt: String) -> some View {
+                        _ range: ClosedRange<Double>, _ fmt: String,
+                        step: Double? = nil) -> some View {
         HStack {
             Text(title)
-            Slider(value: v, in: range)
+            if let step {
+                Slider(value: v, in: range, step: step)
+            } else {
+                Slider(value: v, in: range)
+            }
             Text(String(format: fmt, v.wrappedValue))
                 .font(.caption).foregroundColor(.secondary)
                 .frame(width: 36, alignment: .trailing)
         }
     }
 
-    private func picker(_ title: String, _ v: Binding<String>) -> some View {
+    private func segmented(_ title: String, _ v: Binding<Int>,
+                           _ options: [String]) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(title)
+            Picker(title, selection: v) {
+                ForEach(Array(options.enumerated()), id: \.offset) { i, o in
+                    Text(o).tag(i)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+        }
+    }
+
+    private func segmentedValues(_ title: String, _ v: Binding<Int>,
+                                 _ values: [Int]) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(title)
+            Picker(title, selection: v) {
+                ForEach(values, id: \.self) { n in
+                    Text("\(n)").tag(n)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+        }
+    }
+
+    private func picker(_ title: String, _ v: Binding<String>,
+                        _ options: [String]) -> some View {
         Picker(title, selection: v) {
-            ForEach(["书名", "章节", "进度", "时间", "无"], id: \.self) {
+            ForEach(options, id: \.self) {
                 Text($0).tag($0)
             }
         }
     }
 }
-
-// PhotosUI 占位类型（避免在 ReaderSettingsView 里直接持有）
 
 // MARK: 漫画阅读
 struct MangaReader: View {
@@ -284,8 +902,10 @@ struct MangaReader: View {
         Group {
             if loading {
                 ProgressView()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if let error {
                 LoadStateView(message: error) { Task { await load() } }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ScrollView {
                     LazyVStack(spacing: 0) {
@@ -308,6 +928,7 @@ struct MangaReader: View {
                 .id(chapter.id)
             }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .task(id: chapter.id) { await load() }
     }
 
@@ -335,13 +956,18 @@ struct DramaPlayer: View {
         Group {
             if loading {
                 ProgressView()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if let error {
                 LoadStateView(message: error) { Task { await load() } }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if let player {
+                // 不 ignoresSafeArea：视频只占顶/底栏之间的内容区，不压 chrome
                 VideoPlayer(player: player)
-                    .ignoresSafeArea()
             }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        // 黑底只铺内容区，不铺安全区，顶/底栏仍在正常 backdrop 上可读
+        .background(Color.black)
         .task(id: chapter.id) { await load() }
         .onDisappear { player?.pause() }
     }
@@ -357,9 +983,25 @@ struct DramaPlayer: View {
                     "Referer": "https://fanqienovel.com/",
                 ],
             ])
+            guard !Task.isCancelled else { return }
             let item = AVPlayerItem(asset: asset)
             player = AVPlayer(playerItem: item)
             player?.play()
+            // AVPlayerItem 自身失败（签名过期/403/编码不支持）不会抛错，
+            // 轮询 status 把失败显出来给重试入口，避免黑屏死路
+            Task {
+                for _ in 0..<30 {
+                    try? await Task.sleep(nanoseconds: 500_000_000)
+                    if item.status == .failed {
+                        if player?.currentItem === item {
+                            error = item.error?.localizedDescription
+                                ?? "播放失败，点重试或换一集"
+                        }
+                        break
+                    }
+                    if item.status == .readyToPlay { break }
+                }
+            }
         } catch {
             self.error = error.localizedDescription
         }

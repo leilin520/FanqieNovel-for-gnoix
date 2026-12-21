@@ -84,7 +84,9 @@ enum API {
     }
 
     static func work(_ d: [String: Any], kind: WorkKind) -> Work? {
-        let id = str(d, ["bookId", "book_id", "series_id", "seriesId", "id"])
+        let id = kind == .drama
+            ? str(d, ["series_id", "seriesId", "bookId", "book_id", "id"])
+            : str(d, ["bookId", "book_id", "series_id", "seriesId", "id"])
         let title = PUA.decode(str(d, ["bookName", "book_name", "title", "name",
                                        "series_name", "series_title"]))
         guard !id.isEmpty, !title.isEmpty else { return nil }
@@ -340,7 +342,11 @@ enum API {
         // 1) 签名搜索 genre=0
         var signedEmpty = false
         if let list = try? await signedSearch(keyword, genre: 0) {
-            if !list.isEmpty { return filterAuthor(list, keyword, authorMode) }
+            if !list.isEmpty {
+                let filtered = filterAuthor(list, keyword, authorMode)
+                if !filtered.isEmpty || !authorMode { return filtered }
+                // 搜作者且签名结果无 author 字段被滤空：继续试下面两路，不直接死路
+            }
             signedEmpty = true
         }
         // 2) 轻量搜索
