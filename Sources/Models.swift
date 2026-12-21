@@ -102,6 +102,8 @@ struct ReaderSettings: Codable, Equatable {
     var dividerColorIndex: Int = 0      // 0 默认，其余自定义色板
     var headerTopMargin: Double = 32    // 页眉上边距
     var footerBottomMargin: Double = 12 // 页脚下边距
+    var pageModeIndex: Int = 0          // 翻页方式 0 连续滚动 1 左右翻页
+                                        // 2 覆盖翻页 3 滑动翻页 4 仿真翻页 5 无动画
 }
 
 struct AppSettings: Codable, Equatable {
@@ -194,7 +196,7 @@ extension ReaderSettings {
         case titleAlignIndex, titleScale, titleBottom, chapterTop, chapterBottom
         case headerMid, footerMid, headerShow, footerShow, shareLayout
         case textColorFollow, textColorIndex, dividerOn, dividerColorIndex
-        case headerTopMargin, footerBottomMargin
+        case headerTopMargin, footerBottomMargin, pageModeIndex
     }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -240,6 +242,7 @@ extension ReaderSettings {
         dividerColorIndex = try c.decodeIfPresent(Int.self, forKey: .dividerColorIndex) ?? d.dividerColorIndex
         headerTopMargin = try c.decodeIfPresent(Double.self, forKey: .headerTopMargin) ?? d.headerTopMargin
         footerBottomMargin = try c.decodeIfPresent(Double.self, forKey: .footerBottomMargin) ?? d.footerBottomMargin
+        pageModeIndex = try c.decodeIfPresent(Int.self, forKey: .pageModeIndex) ?? d.pageModeIndex
     }
 }
 

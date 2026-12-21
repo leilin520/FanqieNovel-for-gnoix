@@ -1,115 +1,43 @@
 import SwiftUI
 
-// MARK: 分类标签面板（官方样式：左一级列 + 右三列标签网格）
+// MARK: 分类标签（官方二级标签全表，lei 2026-12-21 截图原文录入）
 struct TagGroup {
     let name: String
     let tags: [String]
 }
 
-/// 面板固定高度约 340，左右各自内部滚动；左列选中橙色+下划线，
-/// 右网格灰底圆角标签，选中橙字浅橙底。
-struct CategoryTagPanel: View {
-    let groups: [TagGroup]
-    @Binding var groupIndex: Int
-    let selectedTag: String
-    let onPick: (String) -> Void
-
-    var body: some View {
-        HStack(alignment: .top, spacing: 0) {
-            ScrollView(showsIndicators: false) {
-                VStack(spacing: 4) {
-                    ForEach(Array(groups.enumerated()), id: \.offset) { i, g in
-                        Button { groupIndex = i } label: {
-                            VStack(spacing: 5) {
-                                Text(g.name)
-                                    .font(.system(size: 15,
-                                                  weight: groupIndex == i
-                                                      ? .semibold : .regular))
-                                    .foregroundColor(groupIndex == i
-                                                     ? .orange : .primary)
-                                    .lineLimit(1)
-                                    .minimumScaleFactor(0.8)
-                                Capsule()
-                                    .fill(groupIndex == i
-                                          ? Color.orange : Color.clear)
-                                    .frame(width: 26, height: 3)
-                            }
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 9)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-                .padding(.vertical, 8)
-            }
-            .frame(width: 86)
-
-            Divider()
-
-            ScrollView(showsIndicators: false) {
-                LazyVGrid(columns: Array(
-                    repeating: GridItem(.flexible(), spacing: 10), count: 3),
-                          spacing: 10) {
-                    ForEach(groups[groupIndex].tags, id: \.self) { tag in
-                        Button { onPick(tag) } label: {
-                            Text(tag)
-                                .font(.system(size: 14,
-                                              weight: selectedTag == tag
-                                                  ? .semibold : .regular))
-                                .foregroundColor(selectedTag == tag
-                                                 ? .orange : .primary)
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.75)
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 10)
-                                .background(selectedTag == tag
-                                            ? Color.orange.opacity(0.14)
-                                            : Color.secondary.opacity(0.12),
-                                            in: RoundedRectangle(cornerRadius: 8))
-                                .contentShape(RoundedRectangle(cornerRadius: 8))
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-                .padding(12)
-            }
-        }
-        .frame(height: 340)
-        .background(Color.secondary.opacity(0.06),
-                    in: RoundedRectangle(cornerRadius: 14))
-        .padding(.horizontal, 16)
-    }
-}
-
-/// 官方分类标签（一级与标签按 lei 截图，缺的自拟官方风）
 enum CategoryTags {
+    /// 小说（男生）：热门标签/主题/角色/情节
     static let novel: [TagGroup] = [
         TagGroup(name: "热门标签", tags: [
-            "无限流", "规则怪谈", "玄幻", "仙侠", "末日求生", "第四天灾",
-            "悬疑脑洞", "悬疑灵异", "末世", "副本", "都市高武", "都市异能",
-            "惊悚游戏", "灵异", "玄幻脑洞", "多女主", "游戏体育", "动漫衍生",
-            "都市", "都市脑洞", "求生",
+            "无限流", "都市高武", "规则怪谈", "都市异能", "玄幻", "第四天灾",
+            "悬疑脑洞", "末日求生", "悬疑灵异", "末世", "克苏鲁", "副本",
+            "都市脑洞", "动漫衍生", "多女主", "游戏体育", "都市", "网游",
+            "东方玄幻", "玄幻脑洞", "轻小说",
         ]),
         TagGroup(name: "主题", tags: [
-            "东方仙侠", "东方玄幻", "悬疑", "搞笑轻松", "游戏动漫", "都市生活",
-            "异能", "克苏鲁", "灵气复苏", "异世大陆", "天灾", "历史古代",
-            "古代", "武侠", "轻小说", "高武世界", "西方奇幻", "都市种田",
-            "宝可梦", "架空", "赛博朋克", "综漫", "历史脑洞", "国运",
-            "男频衍生", "都市日常", "开局", "影视小说", "综影视", "抗战谍战",
+            "东方仙侠", "悬疑", "搞笑轻松", "灵气复苏", "异能", "游戏动漫",
+            "都市生活", "高武世界", "异世大陆", "天灾", "西方奇幻", "武侠",
+            "都市种田", "宝可梦", "赛博朋克", "历史古代", "综漫", "影视小说",
+            "古代", "架空", "男频衍生", "国运", "开局", "综影视",
+            "都市日常", "抗战谍战", "历史脑洞", "仕途", "断层", "清朝",
         ]),
         TagGroup(name: "角色", tags: [
-            "无女主", "单女主", "多女主", "女帝", "奶爸", "赘婿",
-            "神医", "兵王", "废柴", "天才", "反派", "系统",
-            "召唤师", "御兽师", "学霸", "厨神", "剑仙", "皇子",
+            "群像", "反派", "无女主", "扮猪吃虎", "腹黑", "单女主",
+            "女帝", "游戏主播", "特种兵", "校花", "天才", "大佬",
+            "皇帝", "全能", "大小姐", "神探", "神医", "贵族",
+            "特工", "学霸", "奶爸", "战神赘婿", "赘婿",
         ]),
         TagGroup(name: "情节", tags: [
-            "重生", "穿越", "退婚", "打脸", "扮猪吃虎", "升级流",
-            "种田", "经商", "复仇", "探险", "争霸", "救世",
-            "签到", "抽奖", "无敌流", "幕后流", "经营", "逃亡",
+            "修仙", "惊悚游戏", "系统", "灵异", "诸天万界", "仙侠",
+            "斩神", "无脑爽", "废土", "盗墓", "推理", "求生",
+            "山海经", "重生", "火影", "三国", "星际", "黑化",
+            "双系统", "宠物", "奥特同人", "风水秘术", "卡牌", "电竞",
+            "无敌", "二次元", "传统玄幻", "穿越", "捉鬼", "升级流",
         ]),
     ]
 
+    /// 短剧：情节/主题/背景/角色
     static let drama: [TagGroup] = [
         TagGroup(name: "情节", tags: [
             "都市爱情", "都市日常", "女性成长", "都市脑洞", "家庭伦理", "奇幻脑洞",
@@ -122,27 +50,33 @@ enum CategoryTags {
             "马甲", "日久生情", "系统", "亲情", "反转", "先婚后爱",
             "家长里短", "闪婚", "暗恋成真", "穿书", "破镜重圆", "追妻",
             "异能", "传承觉醒", "意难平", "喜剧", "欢喜冤家", "奇幻",
-            "甜宠", "读心术", "天下无敌",
+            "甜蜜", "读心术", "天下无敌", "青梅竹马", "玄学",
+            "一见钟情", "灰姑娘", "替嫁", "双向奔赴", "直播", "前世今生",
         ]),
         TagGroup(name: "背景", tags: [
-            "都市", "农村", "古代", "民国", "年代", "校园",
-            "职场", "豪门", "宫廷", "江湖", "军营", "医院",
-            "乡村", "异世界", "末世",
+            "现代", "都市", "乡村", "古代", "年代", "架空",
+            "职场", "民国", "校园", "宫廷", "星光", "异界",
+            "方言", "末世", "朝堂", "史诗奇幻", "幻想空间", "荒岛",
+            "海岛",
         ]),
         TagGroup(name: "角色", tags: [
-            "总裁", "灰姑娘", "赘婿", "神医", "战神", "兵王",
-            "女帝", "王爷", "太子", "奶爸", "宝妈", "律师",
-            "医生", "教师", "农民",
+            "大男主", "大女主", "女强", "萌宝", "群像", "小人物",
+            "医生", "古灵精怪", "强强联合", "王爷", "神医", "皇帝",
+            "婆媳", "王妃", "业界精英", "天才", "福宝", "另辟蹊径",
+            "太子", "女帝", "律师", "公主", "反转", "常胜",
+            "皇后", "替身", "萌宠", "乖乖女", "世子", "皇子",
         ]),
     ]
 
+    /// 漫画：幻想/古风/恋爱/日常/小说漫改/悬疑灵异/真人漫
     static let manga: [TagGroup] = [
         TagGroup(name: "幻想", tags: [
             "玄幻", "系统", "重生", "穿越", "末世", "无限流",
             "星际", "异能", "都市脑洞", "西幻", "开挂", "妖怪",
         ]),
         TagGroup(name: "古风", tags: [
-            "全部", "公主", "宫斗宅斗", "医术", "武侠仙侠", "王公贵族", "虐恋情深",
+            "全部", "公主", "宫斗宅斗", "医术", "武侠仙侠", "王公贵族",
+            "虐恋情深",
         ]),
         TagGroup(name: "恋爱", tags: [
             "全部", "替身", "校园", "萌宝", "娱乐圈", "甜宠",
@@ -152,23 +86,22 @@ enum CategoryTags {
             "种田", "美食", "都市日常", "历史百科", "治愈/萌系", "搞笑轻松",
             "正能量", "剧情",
         ]),
-        TagGroup(name: "小说漫改", tags: [
-            "全部", "玄幻", "都市", "仙侠", "言情", "悬疑",
-            "历史", "科幻", "武侠", "校园", "热血", "逆袭",
-        ]),
-        TagGroup(name: "悬疑灵异", tags: [
-            "全部", "悬疑", "灵异", "恐怖", "惊悚", "推理",
-            "探险", "盗墓", "怪谈", "末世", "丧尸", "克苏鲁",
-        ]),
-        TagGroup(name: "真人漫", tags: [
-            "全部", "都市", "恋爱", "豪门", "职场", "校园",
-            "古风", "悬疑", "逆袭", "甜宠", "家庭", "年代",
-        ]),
+        TagGroup(name: "小说漫改", tags: ["影视"]),
+        TagGroup(name: "悬疑灵异", tags: ["全部", "推理", "恐怖"]),
+        TagGroup(name: "真人漫", tags: ["真人漫"]),
     ]
+
+    static func groups(for kind: WorkKind) -> [TagGroup] {
+        switch kind {
+        case .novel: return novel
+        case .drama: return drama
+        case .manga: return manga
+        }
+    }
 }
 
-/// 分类按钮（网格图标）：放在一级/二级分类行末尾，
-/// 点开底部面板三列分类（参考己阅发现页红圈样式）。
+/// 分类按钮（网格图标）：放一级/二级分类行最右边，
+/// 点开底部面板三列分类。
 struct CategoryGridButton: View {
     let action: () -> Void
     var body: some View {
@@ -200,8 +133,7 @@ struct CategorySheet: View {
                     ForEach(Array(groups.enumerated()), id: \.offset) { gi, g in
                         VStack(alignment: .leading, spacing: 10) {
                             if groups.count > 1 || !g.name.isEmpty {
-                                Text(g.name)
-                                    .font(.headline)
+                                Text(g.name).font(.headline)
                             }
                             LazyVGrid(columns: Array(
                                 repeating: GridItem(.flexible(), spacing: 10),
@@ -254,40 +186,17 @@ struct CategorySheet: View {
     }
 }
 
-/// 书城（lei 规格）：
-/// 第一行：小说/短剧/漫画做成一个按钮，点一下循环切换
-/// （显示当前，如「小说 ⇄」，放原小说按钮位置）；其后胶囊气泡：
-/// 小说版 排行榜/分类发现/猜你喜欢，短剧版 筛选/排行榜/新剧，
-/// 漫画版 排行榜/分类/热门推荐。图册/列表切换与刷新在导航栏
-/// （RootView），kind 与 refreshToken 由 RootView 传入。
-/// 第二行：小说版 推荐/小说/经典胶囊气泡；短剧/漫画版搜索框+搜索按钮。
-/// 各 kind 的 section 状态在这里持有，切换 kind 不丢各自位置。
+/// 书城（lei 2026-12-21 规格，三版块统一）：
+/// 导航条下一行 = 小说/短剧/漫画循环切换按钮 + 一级分类胶囊
+/// （横向滚动）+ 最右分类按钮；
+/// 下一行 = 横版搜索框（搜当前版块）；
+/// 下一行 = 当前一级对应的二级分类胶囊（横向滚动）+ 最右分类按钮；
+/// 下面 = 对应二级分类的内容。分类按钮点开底部三列面板。
+/// 图册/列表切换与刷新在导航栏（RootView）。
 struct StoreView: View {
     @ObservedObject var store = Store.shared
     @Binding var kind: WorkKind
     let refreshToken: Int
-    @State private var novelSection = 0  // 0 排行榜 1 分类发现 2 猜你喜欢
-    @State private var dramaSection = 0  // 0 筛选 1 排行榜 2 新剧
-    @State private var mangaSection = 2  // 同上
-    @State private var showSectionSheet = false
-
-    private var section: Binding<Int> {
-        Binding(
-            get: {
-                switch kind {
-                case .novel: return novelSection
-                case .drama: return dramaSection
-                case .manga: return mangaSection
-                }
-            },
-            set: { value in
-                switch kind {
-                case .novel: novelSection = value
-                case .drama: dramaSection = value
-                case .manga: mangaSection = value
-                }
-            })
-    }
 
     private var grid: Binding<Bool> {
         Binding(
@@ -308,399 +217,165 @@ struct StoreView: View {
             })
     }
 
-    private var sectionTitles: [String] {
-        switch kind {
-        case .novel: return ["排行榜", "分类发现", "猜你喜欢"]
-        case .drama: return ["筛选", "排行榜", "新剧"]
-        case .manga: return ["排行榜", "分类", "热门推荐"]
+    var body: some View {
+        // .id(kind)：三版块同为 CategoryStoreView，不加 id 会复用
+        // @State 把上一版块的分类/列表带过来且 .task 不重跑；
+        // 各版块状态靠切换时重新加载（默认一级第一个标签）
+        CategoryStoreView(kind: kind, grid: grid,
+                          refreshToken: refreshToken,
+                          onSwitchKind: {
+                              withAnimation(.easeInOut(duration: 0.18)) {
+                                  switch kind {
+                                  case .novel: kind = .drama
+                                  case .drama: kind = .manga
+                                  case .manga: kind = .novel
+                                  }
+                              }
+                          })
+            .id(kind.rawValue)
+    }
+}
+
+// MARK: 单版块分类页（一级行 / 搜索行 / 二级行 / 内容）
+struct CategoryStoreView: View {
+    let kind: WorkKind
+    @Binding var grid: Bool
+    let refreshToken: Int
+    let onSwitchKind: () -> Void
+
+    @State private var groupIndex = 0
+    @State private var selectedTag: String?
+    @State private var keyword = ""
+    @State private var searching = false
+    @State private var works: [Work] = []
+    @State private var loading = false
+    @State private var error: String?
+    @State private var categories: [API.Category] = []
+    @State private var showGroupSheet = false
+    @State private var showTagSheet = false
+
+    private var groups: [TagGroup] { CategoryTags.groups(for: kind) }
+    private var group: TagGroup {
+        groups[min(groupIndex, groups.count - 1)]
+    }
+    /// 默认选中当前一级的第一个二级标签
+    private var effectiveTag: String {
+        if let selectedTag, group.tags.contains(selectedTag) {
+            return selectedTag
         }
+        return group.tags.first ?? ""
+    }
+    /// 「全部」按所属一级名搜（如古风全部→搜「古风」）
+    private var effectiveQuery: String {
+        effectiveTag == "全部" ? group.name : effectiveTag
     }
 
     var body: some View {
         VStack(spacing: 0) {
+            // 第一行：切换按钮 + 一级分类 + 最右分类按钮
             HStack(spacing: 8) {
-                // 循环切换按钮：小说 → 短剧 → 漫画 → 小说
-                Button {
-                    withAnimation(.easeInOut(duration: 0.18)) {
-                        switch kind {
-                        case .novel: kind = .drama
-                        case .drama: kind = .manga
-                        case .manga: kind = .novel
-                        }
-                    }
-                } label: {
+                Button(action: onSwitchKind) {
                     Text("\(kind.title) ⇄")
                         .font(.system(size: 15, weight: .semibold))
                         .lineLimit(1)
+                        .fixedSize()
                         .padding(.horizontal, 12).padding(.vertical, 8)
                         .background(Color.accentColor, in: Capsule())
                         .foregroundColor(.white)
+                        .contentShape(Capsule())
                 }
+                .buttonStyle(.plain)
                 .accessibilityLabel("当前\(kind.title)，点按切换")
 
-                ForEach(Array(sectionTitles.enumerated()), id: \.offset) { i, t in
-                    Button(t) {
-                        withAnimation(.easeInOut(duration: 0.18)) {
-                            section.wrappedValue = i
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(Array(groups.enumerated()),
+                                id: \.offset) { i, g in
+                            capsule(g.name, active: groupIndex == i) {
+                                pickGroup(i)
+                            }
                         }
                     }
-                    .font(.system(size: 14,
-                                  weight: section.wrappedValue == i
-                                      ? .semibold : .medium))
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.8)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 8)
-                    .background(section.wrappedValue == i
-                                ? Color.accentColor.opacity(0.18)
-                                : Color.secondary.opacity(0.12),
-                                in: Capsule())
-                    .contentShape(Capsule())
-                    .foregroundColor(section.wrappedValue == i
-                                     ? .accentColor : .primary)
                 }
-                // 一级分类行末尾分类按钮（取消图册切换按钮，
-                // 图册/列表在导航栏）：底部三列面板选一级分类
-                CategoryGridButton { showSectionSheet = true }
+                CategoryGridButton { showGroupSheet = true }
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 8)
 
-            // .id(kind.rawValue)：短剧/漫画同为 MediaStoreView，不加 id 会复用
-            // @State 把上一 kind 的列表带过来且 .task 不重跑
-            switch kind {
-            case .novel:
-                NovelStoreView(section: section, grid: grid,
-                               refreshToken: refreshToken).id(kind.rawValue)
-            case .drama:
-                MediaStoreView(kind: .drama, section: section, grid: grid,
-                               refreshToken: refreshToken)
-                    .id(kind.rawValue)
-            case .manga:
-                MediaStoreView(kind: .manga, section: section, grid: grid,
-                               refreshToken: refreshToken)
-                    .id(kind.rawValue)
-            }
-        }
-        .sheet(isPresented: $showSectionSheet) {
-            CategorySheet(
-                title: "\(kind.title)分类",
-                groups: [TagGroup(name: "", tags: sectionTitles)],
-                selected: sectionTitles[section.wrappedValue]) { _, tag in
-                if let i = sectionTitles.firstIndex(of: tag) {
-                    section.wrappedValue = i
-                }
-            }
-        }
-    }
-}
-
-// MARK: 小说书城
-struct NovelStoreView: View {
-    @Binding var section: Int
-    @Binding var grid: Bool
-    let refreshToken: Int
-    @State private var tab = 0     // 0 推荐 1 小说 2 经典
-    @State private var rankBoard = 0
-    @State private var gender = 0
-    @State private var categories: [API.Category] = []
-    @State private var tagGroup = 0
-    @State private var selectedTag: String?
-    @State private var works: [Work] = []
-    @State private var loading = false
-    @State private var error: String?
-    @State private var showCategorySheet = false
-
-    /// 默认选中第一个一级的第一个标签，进分类发现自动加载它
-    private var effectiveTag: String {
-        selectedTag ?? CategoryTags.novel[0].tags[0]
-    }
-
-    var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
-                // 第二行：推荐 / 小说 / 经典胶囊气泡
-                HStack(spacing: 10) {
-                    ForEach(Array(["推荐", "小说", "经典"].enumerated()),
-                            id: \.offset) { i, t in
-                        Button(t) { tab = i; Task { await load() } }
-                            .font(.subheadline.weight(tab == i ? .semibold : .medium))
-                            .padding(.horizontal, 18).padding(.vertical, 7)
-                            .background(tab == i ? Color.accentColor
-                                        : Color.secondary.opacity(0.15),
-                                        in: Capsule())
-                            .contentShape(Capsule())
-                            .foregroundColor(tab == i ? .white : .primary)
-                    }
-                    Spacer()
-                    // 二级行末尾分类按钮：底部三列面板选分类标签
-                    CategoryGridButton { showCategorySheet = true }
-                }
-                .padding(.horizontal, 16)
-
-                if section == 0 {
-                    ChipRow(items: ["推荐榜", "完结榜", "巅峰榜", "新书榜"],
-                            selected: $rankBoard)
-                        .onChange(of: rankBoard) { _ in Task { await load() } }
-                    ChipRow(items: ["男频", "女频"], selected: $gender)
-                        .onChange(of: gender) { _ in Task { await load() } }
-                } else if section == 1 {
-                    CategoryTagPanel(groups: CategoryTags.novel,
-                                     groupIndex: $tagGroup,
-                                     selectedTag: effectiveTag) { tag in
-                        selectedTag = tag
-                        Task { await load() }
-                    }
-                }
-
-                if loading {
-                    ProgressView().frame(maxWidth: .infinity).padding(.vertical, 50)
-                } else if let error {
-                    LoadStateView(message: error) { Task { await load() } }
-                } else if works.isEmpty {
-                    LoadStateView(message: "暂无内容，下拉或点重试") { Task { await load() } }
-                } else {
-                    if section == 1 {
-                        Text("分类 · \(effectiveTag) · \(works.count)条")
-                            .font(.subheadline).foregroundColor(.secondary)
-                            .padding(.horizontal, 16)
-                    }
-                    WorkListView(works: works, grid: $grid, ranked: section == 0)
-                }
-            }
-            .padding(.top, 4)
-            .padding(.bottom, 24)
-        }
-        .refreshable { await load() }
-        .task { if works.isEmpty { await load() } }
-        .onChange(of: section) { _ in Task { await load() } }
-        .onChange(of: refreshToken) { _ in Task { await load() } }
-        .sheet(isPresented: $showCategorySheet) {
-            CategorySheet(title: "小说分类",
-                          groups: CategoryTags.novel,
-                          selected: effectiveTag) { gi, tag in
-                tagGroup = gi
-                selectedTag = tag
-                section = 1
-                Task { await load() }
-            }
-        }
-    }
-
-    /// 点标签出对应内容：先按标签名匹配分类榜（男/女频都试，
-    /// 男频优先），匹配不到或分类榜拉不到走关键词搜索。
-    private func tagWorks(_ tag: String) async throws -> [Work] {
-        if categories.isEmpty {
-            categories = (try? await API.categories()) ?? []
-        }
-        let exact = categories.filter { $0.name == tag }
-        let fuzzy = exact.isEmpty
-            ? categories.filter { $0.name.contains(tag) || tag.contains($0.name) }
-            : []
-        for cat in (exact + fuzzy).sorted(by: { $0.male && !$1.male }) {
-            if let list = try? await API.categoryBooks(cat), !list.isEmpty {
-                return list
-            }
-        }
-        return try await API.searchNovel(tag, authorMode: false)
-    }
-
-    private func load() async {
-        loading = true; error = nil
-        do {
-            switch section {
-            case 0:
-                // 推荐榜=男/女频精选，完结榜=书库完结筛选补明文，
-                // 巅峰榜=top30，新书榜=分类榜 rankMold=1
-                switch rankBoard {
-                case 0:
-                    works = try await API.rankRecommend(type: gender == 0 ? 2 : 3)
-                case 1:
-                    works = try await API.finishedBooks(male: gender == 0)
-                case 2:
-                    works = try await API.top30()
-                default:
-                    works = try await API.newBookRank(male: gender == 0)
-                }
-            case 1:
-                works = try await tagWorks(effectiveTag)
-            default:
-                // 猜你喜欢：热门 Top30 + 首页编辑推荐合并
-                if tab == 2 {
-                    // 经典 = 出版书单
-                    works = try await API.publicationBooks()
-                } else {
-                    var list = (try? await API.top30()) ?? []
-                    if let home = try? await API.homeLists() {
-                        let extra = tab == 1 ? home.boy + home.girl
-                            : home.editor + home.week
-                        var seen = Set(list.map(\.id))
-                        list += extra.filter { seen.insert($0.id).inserted }
-                    }
-                    if list.isEmpty { throw API.Err.emptyResult }
-                    works = list
-                }
-            }
-            if section == 0, tab != 0 {
-                // 小说/经典 tab 以首页对应榜单补充（分类标签结果不掺）
-                if let home = try? await API.homeLists() {
-                    let extra = tab == 1 ? home.boy + home.girl : home.week
-                    var seen = Set(works.map(\.id))
-                    works += extra.filter { seen.insert($0.id).inserted }
-                }
-            }
-        } catch {
-            self.error = error.localizedDescription
-            works = []
-        }
-        loading = false
-    }
-}
-
-// MARK: 漫画 / 短剧书城
-/// section 胶囊在 StoreView 第一行，与切换按钮一行。
-/// 短剧：0 筛选=类型胶囊（全部/漫剧/真人剧/AI剧，走核心
-/// category.list）+ 官方分类标签面板（点标签走签名搜索），
-/// 1 排行榜=核心 rank，2 新剧=核心 rank 新剧榜；
-/// 漫画：0 排行榜=签名搜索热门词聚合，1 分类=官方分类标签
-/// 面板（点标签走签名搜索），热门推荐=签名 bookmall tab 9。
-/// 第二行搜索框+搜索按钮，搜索结果覆盖当前 section，
-/// 清空关键词回到 section 列表。
-struct MediaStoreView: View {
-    let kind: WorkKind
-    @Binding var section: Int
-    @Binding var grid: Bool
-    let refreshToken: Int
-    @State private var keyword = ""
-    @State private var searching = false
-    @State private var tagGroup = 0
-    @State private var selectedTag: String?
-    @State private var selectedTagGroup = ""
-    @State private var dramaType = "all"
-    @State private var dramaTypeMode = false
-    @State private var dramaFilter: API.DramaFilter?
-    @State private var dramaSelected: [String: String] = [:]
-    @State private var works: [Work] = []
-    @State private var loading = false
-    @State private var error: String?
-    @State private var showCategorySheet = false
-
-    private var groups: [TagGroup] {
-        kind == .drama ? CategoryTags.drama : CategoryTags.manga
-    }
-
-    /// 默认选中第一个一级的第一个标签，进分类/筛选自动加载它
-    private var effectiveTag: String {
-        selectedTag ?? groups[0].tags[0]
-    }
-
-    /// 「全部」标签按所属一级名搜（如古风全部→搜「古风」）
-    private var effectiveQuery: String {
-        effectiveTag == "全部" && !selectedTagGroup.isEmpty
-            ? selectedTagGroup : effectiveTag
-    }
-
-    private var dramaTypes: [API.DramaFilterOption] {
-        if let types = dramaFilter?.types, !types.isEmpty { return types }
-        return [API.DramaFilterOption(id: "all", label: "全部")]
-    }
-
-    private var dramaTypeLabel: String {
-        dramaTypes.first { $0.id == dramaType }?.label ?? "全部"
-    }
-
-    private var sectionTitle: String {
-        if kind == .drama {
-            switch section {
-            case 0: return "筛选"
-            case 1: return "排行榜"
-            default: return "新剧"
-            }
-        }
-        switch section {
-        case 0: return "排行榜"
-        case 1: return "分类"
-        default: return "热门推荐"
-        }
-    }
-
-    private var resultTitle: String {
-        if searching { return "搜索 · \(works.count) 条结果" }
-        if kind == .drama && section == 0 {
-            return dramaTypeMode
-                ? "筛选 · \(dramaTypeLabel) · \(works.count)条"
-                : "分类 · \(effectiveTag) · \(works.count)条"
-        }
-        if kind == .manga && section == 1 {
-            return "分类 · \(effectiveTag) · \(works.count)条"
-        }
-        return "\(sectionTitle) · \(works.count) 条结果"
-    }
-
-    var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
-                // 第二行：搜索框 + 搜索按钮
-                HStack(spacing: 10) {
-                    TextField(kind == .drama ? "输入短剧名称或编号"
-                              : "输入漫画名称或编号", text: $keyword)
+            // 第二行：横版搜索框
+            HStack(spacing: 10) {
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass")
+                        .foregroundColor(.secondary)
+                    TextField("搜索\(kind.title)", text: $keyword)
                         .submitLabel(.search)
                         .onSubmit { Task { await search() } }
-                        .padding(.horizontal, 12).padding(.vertical, 10)
-                        .background(Color.secondary.opacity(0.12), in: Capsule())
-                    Button("搜索") { Task { await search() } }
-                        .buttonStyle(.borderedProminent)
-                    // 二级行末尾分类按钮：底部三列面板选分类标签
-                    CategoryGridButton { showCategorySheet = true }
-                }
-                .padding(.horizontal, 16)
-
-                if kind == .drama && section == 0 && !searching {
-                    dramaTypeRow
-                    CategoryTagPanel(groups: groups,
-                                     groupIndex: $tagGroup,
-                                     selectedTag: dramaTypeMode
-                                         ? "" : effectiveTag) { tag in
-                        pickTag(tag)
+                    if !keyword.isEmpty {
+                        Button { keyword = "" } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundColor(.secondary)
+                        }
+                        .buttonStyle(.plain)
                     }
                 }
-
-                if kind == .manga && section == 1 && !searching {
-                    CategoryTagPanel(groups: groups,
-                                     groupIndex: $tagGroup,
-                                     selectedTag: effectiveTag) { tag in
-                        pickTag(tag)
-                    }
-                }
-
-                if loading {
-                    ProgressView().frame(maxWidth: .infinity).padding(.vertical, 50)
-                } else if let error {
-                    LoadStateView(message: error) { Task { await reload() } }
-                } else if works.isEmpty {
-                    LoadStateView(message: searching
-                                  ? "没有搜到，换个关键词试试"
-                                  : "暂无内容，下拉刷新试试") {
-                        Task { await reload() }
-                    }
-                } else {
-                    Text(resultTitle)
-                        .font(.subheadline).foregroundColor(.secondary)
-                        .padding(.horizontal, 16)
-                    WorkListView(works: works, grid: $grid,
-                                 ranked: !searching && (kind == .drama ? section == 1 : section == 0))
-                }
+                .padding(.horizontal, 12).padding(.vertical, 10)
+                .background(Color.secondary.opacity(0.12), in: Capsule())
+                Button("搜索") { Task { await search() } }
+                    .buttonStyle(.borderedProminent)
             }
-            .padding(.top, 4)
-            .padding(.bottom, 24)
+            .padding(.horizontal, 16)
+            .padding(.bottom, 8)
+
+            // 第三行：二级分类 + 最右分类按钮
+            HStack(spacing: 8) {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(group.tags, id: \.self) { tag in
+                            capsule(tag, active: effectiveTag == tag
+                                    && !searching) {
+                                pickTag(tag)
+                            }
+                        }
+                    }
+                }
+                CategoryGridButton { showTagSheet = true }
+            }
+            .padding(.horizontal, 16)
+            .padding(.bottom, 8)
+
+            // 内容
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    if loading {
+                        ProgressView()
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 50)
+                    } else if let error {
+                        LoadStateView(message: error) {
+                            Task { await reload() }
+                        }
+                    } else if works.isEmpty {
+                        LoadStateView(message: searching
+                                      ? "没有搜到，换个关键词试试"
+                                      : "暂无内容，下拉刷新试试") {
+                            Task { await reload() }
+                        }
+                    } else {
+                        Text(searching
+                             ? "搜索 · \(works.count) 条结果"
+                             : "\(group.name) · \(effectiveTag) · \(works.count)条")
+                            .font(.subheadline)
+                            .foregroundColor(.secondary)
+                            .padding(.horizontal, 16)
+                        WorkListView(works: works, grid: $grid)
+                    }
+                }
+                .padding(.top, 4)
+                .padding(.bottom, 24)
+            }
+            .refreshable { await reload() }
         }
-        .refreshable { await reload() }
         .task { if works.isEmpty { await load() } }
-        .onChange(of: section) { _ in
-            searching = false
-            keyword = ""
-            Task { await load() }
-        }
         .onChange(of: keyword) { value in
             if value.isEmpty && searching {
                 searching = false
@@ -708,55 +383,58 @@ struct MediaStoreView: View {
             }
         }
         .onChange(of: refreshToken) { _ in Task { await reload() } }
-        .sheet(isPresented: $showCategorySheet) {
-            CategorySheet(title: kind == .drama ? "短剧分类" : "漫画分类",
-                          groups: groups,
-                          selected: effectiveTag) { gi, tag in
-                searching = false
-                keyword = ""
-                section = kind == .drama ? 0 : 1
-                pickTag(tag, groupIndex: gi)
-            }
-        }
-    }
-
-    /// 短剧类型行：全部/漫剧/真人剧/AI剧（id 与文案来自核心
-    /// category.options），点类型走原 dramaFilterList，
-    /// 面板标签取消选中；点标签则切回标签搜索。
-    private var dramaTypeRow: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                ForEach(dramaTypes) { item in
-                    let active = dramaTypeMode && dramaType == item.id
-                    Button(item.label) {
-                        dramaType = item.id
-                        dramaTypeMode = true
-                        dramaSelected = [:]
-                        Task { await load() }
-                    }
-                    .font(.subheadline.weight(active ? .semibold : .regular))
-                    .lineLimit(1)
-                    .padding(.horizontal, 16).padding(.vertical, 7)
-                    .background(active ? Color.accentColor
-                                : Color.secondary.opacity(0.15),
-                                in: Capsule())
-                    .contentShape(Capsule())
-                    .foregroundColor(active ? .white : .primary)
+        .sheet(isPresented: $showGroupSheet) {
+            CategorySheet(
+                title: "\(kind.title)分类",
+                groups: [TagGroup(name: "",
+                                  tags: groups.map(\.name))],
+                selected: group.name) { _, name in
+                if let i = groups.firstIndex(where: { $0.name == name }) {
+                    pickGroup(i)
                 }
             }
-            .padding(.horizontal, 16)
+        }
+        .sheet(isPresented: $showTagSheet) {
+            CategorySheet(title: "\(kind.title)分类",
+                          groups: groups,
+                          selected: effectiveTag) { gi, tag in
+                groupIndex = gi
+                pickTag(tag)
+            }
         }
     }
 
-    private func pickTag(_ tag: String, groupIndex: Int? = nil) {
-        if let groupIndex { tagGroup = groupIndex }
-        selectedTag = tag
-        selectedTagGroup = groups[tagGroup].name
-        dramaTypeMode = false
+    private func capsule(_ title: String, active: Bool,
+                         action: @escaping () -> Void) -> some View {
+        Button(title, action: action)
+            .font(.system(size: 14,
+                          weight: active ? .semibold : .medium))
+            .lineLimit(1)
+            .fixedSize()
+            .padding(.horizontal, 14).padding(.vertical, 8)
+            .background(active ? Color.accentColor.opacity(0.18)
+                        : Color.secondary.opacity(0.12),
+                        in: Capsule())
+            .contentShape(Capsule())
+            .foregroundColor(active ? .accentColor : .primary)
+            .buttonStyle(.plain)
+    }
+
+    private func pickGroup(_ i: Int) {
+        groupIndex = i
+        selectedTag = groups[i].tags.first
+        searching = false
+        keyword = ""
         Task { await load() }
     }
 
-    /// 搜索态刷新重跑搜索，section 态刷新重跑当前 section
+    private func pickTag(_ tag: String) {
+        selectedTag = tag
+        searching = false
+        keyword = ""
+        Task { await load() }
+    }
+
     private func reload() async {
         if searching { await search() } else { await load() }
     }
@@ -764,34 +442,13 @@ struct MediaStoreView: View {
     private func load() async {
         loading = true; error = nil
         do {
-            if kind == .drama {
-                switch section {
-                case 0:
-                    // 类型行需要核心给的 types，拉不到只剩「全部」
-                    if dramaFilter == nil {
-                        dramaFilter = try? await API.dramaFilterOptions(
-                            type: dramaType)
-                    }
-                    if dramaTypeMode {
-                        works = try await API.dramaFilterList(
-                            type: dramaType, selected: dramaSelected)
-                    } else {
-                        works = try await API.searchDrama(effectiveQuery)
-                    }
-                case 1:
-                    works = try await API.dramaRank()
-                default:
-                    works = try await API.dramaNew()
-                }
-            } else {
-                switch section {
-                case 0:
-                    works = try await API.mangaRank()
-                case 1:
-                    works = try await API.searchManga(effectiveQuery)
-                default:
-                    works = try await API.mediaDiscovery(kind: kind)
-                }
+            switch kind {
+            case .novel:
+                works = try await novelTagWorks(effectiveQuery)
+            case .manga:
+                works = try await API.searchManga(effectiveQuery)
+            case .drama:
+                works = try await API.searchDrama(effectiveQuery)
             }
         } catch {
             self.error = error.localizedDescription
@@ -806,15 +463,39 @@ struct MediaStoreView: View {
         searching = true
         loading = true; error = nil
         do {
-            if kind == .drama {
-                works = try await API.searchDrama(kw)
-            } else {
+            switch kind {
+            case .novel:
+                works = try await API.searchNovel(kw, authorMode: false)
+            case .manga:
                 works = try await API.searchManga(kw)
+            case .drama:
+                works = try await API.searchDrama(kw)
             }
         } catch {
             self.error = error.localizedDescription
             works = []
         }
         loading = false
+    }
+
+    /// 小说点标签：先按标签名匹配分类榜（男/女频都试，男频
+    /// 优先），匹配不到或分类榜拉不到走关键词搜索。
+    private func novelTagWorks(_ tag: String) async throws -> [Work] {
+        if categories.isEmpty {
+            categories = (try? await API.categories()) ?? []
+        }
+        let exact = categories.filter { $0.name == tag }
+        let fuzzy = exact.isEmpty
+            ? categories.filter {
+                $0.name.contains(tag) || tag.contains($0.name)
+            }
+            : []
+        for cat in (exact + fuzzy).sorted(by: { $0.male && !$1.male }) {
+            if let list = try? await API.categoryBooks(cat),
+               !list.isEmpty {
+                return list
+            }
+        }
+        return try await API.searchNovel(tag, authorMode: false)
     }
 }

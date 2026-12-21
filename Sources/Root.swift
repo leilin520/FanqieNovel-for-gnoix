@@ -95,6 +95,10 @@ struct RootView: View {
     @State private var showImporter = false
     @State private var importMessage: String?
     @State private var path: [Work] = []
+    // 首帧布局修复：刚进插件时 NavigationStack 隐藏导航栏的
+    // top inset 没收回，分类上方留大块空白，退出再进才消失。
+    // 出现后下一帧重建内容区一次，强制按隐藏导航栏重新布局。
+    @State private var layoutTick = 0
 
     var body: some View {
         VStack(spacing: 0) {
@@ -112,6 +116,13 @@ struct RootView: View {
                     DetailView(work: w)
                 }
                 .toolbar(.hidden, for: .navigationBar)
+                .navigationBarHidden(true)
+                .id(layoutTick)
+            }
+        }
+        .onAppear {
+            if layoutTick == 0 {
+                DispatchQueue.main.async { layoutTick = 1 }
             }
         }
         .background {

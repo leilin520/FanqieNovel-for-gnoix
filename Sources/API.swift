@@ -862,7 +862,11 @@ enum API {
     }
 
     static func cleanChapterText(_ raw: String) -> String {
-        var text = raw
+        // 先剥 <style>/<script> 整块：解密 xhtml 常带整段 CSS，
+        // 只删标签会把 .pageBg { background-image: ... } 之类
+        // 样式文本泄漏进正文（lei 真机：正文前一大段乱码）
+        var text = stripStyleBlocks(raw)
+        text = text
             .replacingOccurrences(of: "</p>", with: "\n")
             .replacingOccurrences(of: "<p>", with: "")
             .replacingOccurrences(of: "</blk>", with: "\n")
@@ -879,9 +883,127 @@ enum API {
             .replacingOccurrences(of: "&#39;", with: "'")
             .replacingOccurrences(of: "&amp;", with: "&")
         text = PUA.decode(text)
-        let lines = text.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { !$0.isEmpty }
+        // 标签剥完后仍可能剩裸 CSS（style 内容没被标签包住、
+        // 或 SSR content 直接混入样式）：再清一遍 CSS 规则块
+        // 与声明行，正文行不受影响
+        text = stripBareCSS(text)
+        let lines = text.split(separator: "\n")
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty && !isCSSLine($0) }
         return lines.joined(separator: "\n")
+    }
+
+    /// 剥 <style>...</style> / <script>...</script> / HTML 注释整块
+    static func stripStyleBlocks(_ raw: String) -> String {
+        var text = raw
+        for pattern in ["(?is)<style[^>]*>.*?</style>",
+                        "(?is)<script[^>]*>.*?</script>",
+                        "(?s)<!--.*?-->"] {
+            text = text.replacingOccurrences(of: pattern, with: "\n",
+                                             options: .regularExpression)
+        }
+        return text
+    }
+
+    /// 清裸 CSS：/* 注释 */、选择器 { 声明 } 规则块（含
+    /// @media 嵌套，平衡花括号扫描）、孤立的 }。
+    /// 只删「选择器像 CSS 且块内像声明」的块，正文里的
+    /// 花括号（如对话/系统提示）不误删。
+    static func stripBareCSS(_ raw: String) -> String {
+        var text = raw.replacingOccurrences(
+            of: "(?s)/\\*.*?\\*/", with: "",
+            options: .regularExpression)
+        // 反复扫描：删掉一个规则块后继续，直到没有可删的
+        for _ in 0..<200 {
+            guard let range = cssRuleRange(in: text) else { break }
+            text.replaceSubrange(range, with: "\n")
+        }
+        // 规则块删完后行首可能剩孤立 }（如「}黑夜将近…」）
+        text = text.replacingOccurrences(
+            of: "(?m)^[ \\t]*\\}+[ \\t]*", with: "",
+            options: .regularExpression)
+        return text
+    }
+
+    /// 找第一个 CSS 规则块的范围（选择器起点到配平的 }）
+    private static func cssRuleRange(in text: String) -> Range<String.Index>? {
+        var searchFrom = text.startIndex
+        while let open = text[searchFrom...].firstIndex(of: "{") {
+            // 选择器 = 上一个 } 或换行之后、{ 之前的文本
+            let head = text[..<open]
+            let cut = max(head.lastIndex(of: "}"), head.lastIndex(of: "\n"))
+            let selStart = cut.map { text.index(after: $0) } ?? text.startIndex
+            let selector = String(text[selStart..<open])
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            // 配平花括号找块尾
+            var depth = 0
+            var idx = open
+            var close: String.Index?
+            while idx < text.endIndex {
+                if text[idx] == "{" { depth += 1 }
+                if text[idx] == "}" {
+                    depth -= 1
+                    if depth == 0 { close = idx; break }
+                }
+                idx = text.index(after: idx)
+            }
+            guard let close else { return nil }
+            let block = String(text[text.index(after: open)..<close])
+            if isCSSSelector(selector) && isCSSBlock(block) {
+                return selStart..<text.index(after: close)
+            }
+            searchFrom = text.index(after: open)
+        }
+        return nil
+    }
+
+    private static func isCJK(_ ch: Character) -> Bool {
+        ch.unicodeScalars.contains {
+            (0x4E00...0x9FFF).contains($0.value)
+                || (0x3400...0x4DBF).contains($0.value)
+        }
+    }
+
+    private static func isCSSSelector(_ s: String) -> Bool {
+        guard !s.isEmpty, s.count <= 160 else { return false }
+        if s.hasPrefix(".") || s.hasPrefix("#") || s.hasPrefix("@") {
+            return true
+        }
+        // .a .b / div.x / img / body p 之类；含中文的不是选择器
+        if s.contains(".") || s.contains("#") || s.contains(":") {
+            return !s.contains(where: { isCJK($0) })
+        }
+        let tags: Set<String> = ["body", "html", "p", "div", "span",
+                                 "img", "a", "h1", "h2", "h3"]
+        return s.split(separator: " ").allSatisfy {
+            tags.contains(String($0).lowercased())
+        }
+    }
+
+    private static func isCSSBlock(_ s: String) -> Bool {
+        // 声明特征：属性: 值; 或 bd- 私有属性或嵌套规则
+        if s.contains("bd-") { return true }
+        if s.contains("{") { return true }  // @media 嵌套
+        let decl = s.range(
+            of: "[a-zA-Z-]+\\s*:\\s*[^;{}]+;",
+            options: .regularExpression)
+        return decl != nil
+    }
+
+    /// 单行 CSS 残留：声明行 / 孤立花括号 / 选择器行
+    private static func isCSSLine(_ line: String) -> Bool {
+        if line == "}" || line == "{" { return true }
+        if line.range(of: "^[a-zA-Z-]+\\s*:\\s*[^;]+;$",
+                      options: .regularExpression) != nil,
+           !line.contains(where: { isCJK($0) }) {
+            return true
+        }
+        if (line.hasPrefix(".") || line.hasPrefix("#")
+            || line.hasPrefix("@")),
+           !line.contains(where: { isCJK($0) }) {
+            return true
+        }
+        return false
     }
 
     // MARK: 目录（签名目录 / 核心短剧分集）

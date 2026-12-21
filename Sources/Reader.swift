@@ -77,7 +77,13 @@ struct ReaderView: View {
                 case .novel:
                     NovelReader(work: work, chapter: current,
                                 total: chapters.count,
-                                statusBarVisible: statusBarVisible)
+                                statusBarVisible: statusBarVisible,
+                                chromeVisible: showChrome,
+                                onPrevChapter: { step(-1) },
+                                onNextChapter: { step(1) },
+                                onToggleChrome: {
+                                    withAnimation { showChrome.toggle() }
+                                })
                 case .manga:
                     MangaReader(work: work, chapter: current)
                 case .drama:
@@ -149,6 +155,12 @@ struct ReaderView: View {
     /// 点内容区：小说/漫画切换上下栏；短剧显示时点按立即隐藏，
     /// 隐藏时由 overlay 唤出（见 body）。
     private func tapContent() {
+        // 小说分页模式：点按分区（左/中/右）在 NovelReader 内处理，
+        // 这里不切换 chrome，避免和翻页点按打架
+        if work.kind == .novel,
+           store.settings.reader.pageModeIndex != 0 {
+            return
+        }
         if work.kind == .drama {
             if showChrome {
                 hideTask?.cancel()
@@ -230,7 +242,15 @@ struct NovelReader: View {
     let chapter: Chapter
     let total: Int
     let statusBarVisible: Bool
+    var chromeVisible: Bool = true
+    var onPrevChapter: () -> Void = {}
+    var onNextChapter: () -> Void = {}
+    var onToggleChrome: () -> Void = {}
     @ObservedObject var store = Store.shared
+    // 分页模式状态
+    @State private var pageIndex = 0
+    @State private var dragX: CGFloat = 0
+    @State private var pageSize: CGSize = .zero
     @State private var text = ""
     @State private var title = ""
     @State private var locked = false
@@ -302,10 +322,11 @@ struct NovelReader: View {
                                 index: chapter.index, total: total,
                                 chapterFraction: chapterFraction,
                                 color: textColor.opacity(0.65))
+                    // 边距为 0 就抵拢：不叠加任何额外间距
                     .padding(.top, rs.headerTopMargin)
                     .padding(.leading, rs.marginLeft)
                     .padding(.trailing, rs.marginRight)
-                    .padding(.bottom, 4)
+                    .padding(.bottom, 0)
             }
             content
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -316,13 +337,18 @@ struct NovelReader: View {
                                 index: chapter.index, total: total,
                                 chapterFraction: chapterFraction,
                                 color: textColor.opacity(0.65))
-                    .padding(.top, 4)
+                    .padding(.top, 0)
                     .padding(.leading, rs.marginLeft)
                     .padding(.trailing, rs.marginRight)
                     .padding(.bottom, rs.footerBottomMargin)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        // 上下栏隐藏时忽略上下安全区：页眉上边距/页脚下边距为 0
+        // 就真正抵拢屏幕上下边，不被状态栏/Home 条安全区顶开；
+        // 上下栏显示时不忽略，页眉页脚紧贴上下栏
+        .ignoresSafeArea(.container,
+                         edges: chromeVisible ? [] : [.top, .bottom])
         .foregroundColor(textColor)
         .background {
             // 无背景图时底色铺满（含安全区）；有背景图时透明，露出 ReaderView 的 backdrop
@@ -344,6 +370,8 @@ struct NovelReader: View {
         } else if let error {
             LoadStateView(message: error) { Task { await load() } }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if rs.pageModeIndex != 0 {
+            pagedContent
         } else {
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
@@ -426,6 +454,248 @@ struct NovelReader: View {
             }
             .id(chapter.id)
         }
+    }
+
+    // MARK: 分页阅读（左右/覆盖/滑动/仿真/无动画）
+    /// 按当前字号/行距/边距估算每页行数切页；长段跨页切分。
+    /// 估算分页（非 TextKit 精确排版），页末可能留白。
+    private func paginate() -> [[String]] {
+        guard pageSize.width > 50, pageSize.height > 50,
+              !paras.isEmpty else {
+            return paras.isEmpty ? [[]] : [paras]
+        }
+        let textWidth = max(60, pageSize.width - rs.marginLeft - rs.marginRight)
+        let charsPerLine = max(8, Int(textWidth
+                                      / max(8, rs.fontSize + rs.charSpacing)))
+        let lineHeight = rs.fontSize * 1.25 + effectiveLineSpacing
+        let capacity = max(5, Int((pageSize.height - rs.marginTop
+                                   - rs.marginBottom) / lineHeight))
+        func lines(of para: String) -> Int {
+            max(1, Int(ceil(Double(para.count + Int(rs.indentChars))
+                            / Double(charsPerLine))))
+        }
+        // 标题占行（只算第一页）
+        let titleLines = max(1, Int(ceil(rs.titleScale * 1.6)))
+            + Int(ceil(rs.titleBottom / lineHeight))
+        var pages: [[String]] = []
+        var page: [String] = []
+        var used = titleLines
+        var queue = paras
+        while !queue.isEmpty {
+            let para = queue.removeFirst()
+            let need = lines(of: para)
+                + Int(ceil(rs.paragraphSpacing / lineHeight))
+            if used + need <= capacity || page.isEmpty && need <= capacity {
+                page.append(para)
+                used += need
+            } else if need > capacity {
+                // 长段切分：本页剩余行数能装多少切多少
+                let remain = max(1, capacity - used)
+                let take = max(charsPerLine,
+                               remain * charsPerLine - Int(rs.indentChars))
+                if para.count > take {
+                    page.append(String(para.prefix(take)))
+                    queue.insert(String(para.dropFirst(take)), at: 0)
+                } else {
+                    page.append(para)
+                }
+                pages.append(page)
+                page = []
+                used = 0
+            } else {
+                pages.append(page)
+                page = [para]
+                used = need
+            }
+        }
+        if !page.isEmpty || pages.isEmpty { pages.append(page) }
+        return pages
+    }
+
+    @ViewBuilder
+    private var pagedContent: some View {
+        let pages = paginate()
+        let mode = clamped(rs.pageModeIndex, 1, 5)
+        GeometryReader { geo in
+            ZStack {
+                // 覆盖/仿真：目标页垫在下面
+                if mode == 2 || mode == 4 {
+                    if dragX < 0, pageIndex + 1 < pages.count {
+                        pageView(pages[pageIndex + 1],
+                                 isFirst: false)
+                    } else if dragX > 0, pageIndex > 0 {
+                        pageView(pages[pageIndex - 1],
+                                 isFirst: pageIndex - 1 == 0)
+                    }
+                }
+                // 左右/滑动：相邻页跟随拖动
+                if mode == 1 || mode == 3 {
+                    if pageIndex > 0 {
+                        pageView(pages[pageIndex - 1],
+                                 isFirst: pageIndex - 1 == 0)
+                            .offset(x: -geo.size.width + dragX)
+                    }
+                    if pageIndex + 1 < pages.count {
+                        pageView(pages[pageIndex + 1], isFirst: false)
+                            .offset(x: geo.size.width + dragX)
+                    }
+                }
+                pageView(pages[clamped(pageIndex, 0, pages.count - 1)],
+                         isFirst: pageIndex == 0)
+                    .offset(x: mode == 5 ? 0 : dragX)
+                    .rotation3DEffect(
+                        .degrees(mode == 4
+                                 ? Double(-dragX / max(1, geo.size.width)) * 55
+                                 : 0),
+                        axis: (x: 0, y: 1, z: 0),
+                        anchor: dragX < 0 ? .leading : .trailing,
+                        perspective: 0.6)
+                    .shadow(color: .black.opacity(
+                        (mode == 2 || mode == 4) && dragX != 0 ? 0.25 : 0),
+                            radius: 12, x: dragX < 0 ? -4 : 4)
+            }
+            .frame(width: geo.size.width, height: geo.size.height)
+            .clipped()
+            .contentShape(Rectangle())
+            .gesture(pageGesture(width: geo.size.width,
+                                 pageCount: pages.count))
+            .onAppear {
+                pageSize = geo.size
+                syncPageFraction(pages.count)
+            }
+            .onChange(of: geo.size) { size in pageSize = size }
+            .onChange(of: pages.count) { count in
+                if pageIndex >= count { pageIndex = max(0, count - 1) }
+                syncPageFraction(count)
+            }
+        }
+        .id(chapter.id)
+    }
+
+    private func pageView(_ pageParas: [String],
+                          isFirst: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Color.clear.frame(height: rs.chapterTop + rs.marginTop)
+            if isFirst {
+                Text(displayTitle)
+                    .font(.system(size: rs.fontSize * rs.titleScale,
+                                  weight: .bold))
+                    .kerning(rs.charSpacing)
+                    .multilineTextAlignment(titleTextAlignment)
+                    .frame(maxWidth: .infinity,
+                           alignment: titleFrameAlignment)
+                    .padding(.bottom, rs.titleBottom)
+            }
+            ForEach(Array(pageParas.enumerated()), id: \.offset) { idx, para in
+                ParaLabel(text: para,
+                          fontSize: rs.fontSize,
+                          weightIndex: rs.fontWeightIndex,
+                          kerning: rs.charSpacing,
+                          lineSpacing: effectiveLineSpacing,
+                          alignIndex: rs.alignIndex,
+                          indentChars: rs.indentChars,
+                          uiColor: textUIColor,
+                          colorKey: textColorKey)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                if idx < pageParas.count - 1 {
+                    Color.clear.frame(height: rs.paragraphSpacing)
+                }
+            }
+            if locked {
+                Text("本章全文暂时没取到，先显示试读预览，稍后重试可读全文。")
+                    .font(.footnote).foregroundColor(.secondary)
+                    .padding(.top, 16)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.leading, rs.marginLeft)
+        .padding(.trailing, rs.marginRight)
+        .frame(maxWidth: .infinity, maxHeight: .infinity,
+               alignment: .topLeading)
+        .background {
+            if store.readerBg == nil {
+                bgColors[clamped(rs.bgIndex, 0, bgColors.count - 1)]
+            }
+        }
+    }
+
+    private func syncPageFraction(_ count: Int) {
+        chapterFraction = count > 1
+            ? Double(clamped(pageIndex, 0, count - 1)) / Double(count - 1)
+            : 0
+    }
+
+    /// 分页手势：拖动跟手翻页；轻点左/右三分之一翻页、
+    /// 点中间切换上下栏。首末页再翻进上一/下一章。
+    private func pageGesture(width: CGFloat, pageCount: Int) -> some Gesture {
+        DragGesture(minimumDistance: 0)
+            .onChanged { value in
+                if rs.pageModeIndex == 5 { return }
+                // 首末页拖动加阻尼
+                var x = value.translation.width
+                if (pageIndex == 0 && x > 0)
+                    || (pageIndex >= pageCount - 1 && x < 0) {
+                    x /= 3
+                }
+                dragX = x
+            }
+            .onEnded { value in
+                let dx = value.translation.width
+                let predicted = value.predictedEndTranslation.width
+                if abs(dx) < 12, abs(value.translation.height) < 12 {
+                    // 轻点分区
+                    dragX = 0
+                    let x = value.startLocation.x
+                    if x < width / 3 {
+                        turnPage(-1, pageCount: pageCount)
+                    } else if x > width * 2 / 3 {
+                        turnPage(1, pageCount: pageCount)
+                    } else {
+                        onToggleChrome()
+                    }
+                    return
+                }
+                if dx < -60 || predicted < -160 {
+                    turnPage(1, pageCount: pageCount)
+                } else if dx > 60 || predicted > 160 {
+                    turnPage(-1, pageCount: pageCount)
+                } else {
+                    withAnimation(pageAnimation) { dragX = 0 }
+                }
+            }
+    }
+
+    private var pageAnimation: Animation? {
+        switch rs.pageModeIndex {
+        case 5: return nil
+        case 3: return .linear(duration: 0.16)
+        case 4: return .easeInOut(duration: 0.32)
+        default: return .easeOut(duration: 0.24)
+        }
+    }
+
+    private func turnPage(_ d: Int, pageCount: Int) {
+        let target = pageIndex + d
+        if target < 0 {
+            dragX = 0
+            onPrevChapter()
+            return
+        }
+        if target >= pageCount {
+            dragX = 0
+            onNextChapter()
+            return
+        }
+        if let anim = pageAnimation {
+            withAnimation(anim) {
+                pageIndex = target
+                dragX = 0
+            }
+        } else {
+            pageIndex = target
+            dragX = 0
+        }
+        syncPageFraction(pageCount)
     }
 
     private var titleTextAlignment: TextAlignment {
@@ -570,6 +840,7 @@ struct NovelReader: View {
     private func load() async {
         loading = true; error = nil
         paras = []; displayTitle = ""; chapterFraction = 0
+        pageIndex = 0; dragX = 0
         do {
             let r = try await API.novelContent(itemId: chapter.id,
                                                bookId: work.id)
@@ -735,6 +1006,14 @@ struct ReaderSettingsView: View {
     @ObservedObject var store = Store.shared
     @Environment(\.dismiss) private var dismiss
 
+    private let pageModes: [(name: String, icon: String)] = [
+        ("连续滚动", "arrow.up.arrow.down"),
+        ("左右翻页", "arrow.left.arrow.right"),
+        ("覆盖翻页", "square.stack"),
+        ("滑动翻页", "rectangle.split.2x1"),
+        ("仿真翻页", "book"),
+        ("无动画", "bolt"),
+    ]
     private let slotOptions = ["书名", "章节", "进度", "时间", "电量 %",
                                "页数", "章节进度", "无"]
     private let showOptions = ["显示", "隐藏", "状态栏显示时隐藏"]
@@ -742,6 +1021,52 @@ struct ReaderSettingsView: View {
     var body: some View {
         NavigationStack {
             Form {
+                Section("阅读模式") {
+                    // 翻页方式六宫格（lei 截图样式：图标+名称，
+                    // 选中蓝边浅蓝底）
+                    LazyVGrid(columns: Array(
+                        repeating: GridItem(.flexible(), spacing: 10),
+                        count: 3), spacing: 10) {
+                        ForEach(Array(pageModes.enumerated()),
+                                id: \.offset) { i, mode in
+                            Button {
+                                store.settings.reader.pageModeIndex = i
+                                store.saveSettings()
+                            } label: {
+                                VStack(spacing: 6) {
+                                    Image(systemName: mode.icon)
+                                        .font(.system(size: 20,
+                                                      weight: .medium))
+                                    Text(mode.name)
+                                        .font(.system(size: 13))
+                                }
+                                .foregroundColor(
+                                    store.settings.reader.pageModeIndex == i
+                                        ? .accentColor : .primary)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 14)
+                                .background(
+                                    store.settings.reader.pageModeIndex == i
+                                        ? Color.accentColor.opacity(0.14)
+                                        : Color.secondary.opacity(0.10),
+                                    in: RoundedRectangle(cornerRadius: 10))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 10)
+                                        .stroke(
+                                            store.settings.reader
+                                                .pageModeIndex == i
+                                                ? Color.accentColor
+                                                : Color.clear,
+                                            lineWidth: 1.5))
+                                .contentShape(RoundedRectangle(
+                                    cornerRadius: 10))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.vertical, 4)
+                }
+
                 Section {
                     slider("字号", $store.settings.reader.fontSize, 14...28, "%.0f")
                     slider("字间距", $store.settings.reader.charSpacing,
