@@ -23,24 +23,52 @@ final class FanqieCore: @unchecked Sendable {
 
     private init() {}
 
+    /// 取消标记：Swift Task 取消时置位，串行队列执行前检查。
+    /// 连点标签时旧聚合任务已被取消，但它已入队的签名调用
+    /// 原先取消不掉，新标签首批只能等旧队列排空；现在过期
+    /// 调用在队首直接跳过（抛 CancellationError），不占核心。
+    private final class CancelBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var cancelled = false
+        func cancel() {
+            lock.lock(); cancelled = true; lock.unlock()
+        }
+        var isCancelled: Bool {
+            lock.lock(); defer { lock.unlock() }; return cancelled
+        }
+    }
+
     /// 调用核心动作，返回信封里的 data 本体（字典/数组/字符串等）。
+    /// 入队前已取消直接抛错不入队；排队中被取消，轮到执行时
+    /// 跳过不调核心；已在执行的那一次同步调用无法打断，照常返回。
     func call(_ action: String, _ params: [String: Any] = [:]) async throws -> Any {
-        try await withCheckedThrowingContinuation { continuation in
-            queue.async {
-                do {
-                    try self.ensureInit()
-                    if action == "play" { lvguo_media_revive() }
-                    let paramsJSON = Self.json(params)
-                    let raw = action.withCString { actionPointer in
-                        paramsJSON.withCString { paramsPointer in
-                            lvguo_call(actionPointer, paramsPointer)
-                        }
+        if Task.isCancelled { throw CancellationError() }
+        let box = CancelBox()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                queue.async {
+                    if box.isCancelled {
+                        continuation.resume(throwing: CancellationError())
+                        return
                     }
-                    continuation.resume(returning: try Self.parse(Self.take(raw)))
-                } catch {
-                    continuation.resume(throwing: error)
+                    do {
+                        try self.ensureInit()
+                        if action == "play" { lvguo_media_revive() }
+                        let paramsJSON = Self.json(params)
+                        let raw = action.withCString { actionPointer in
+                            paramsJSON.withCString { paramsPointer in
+                                lvguo_call(actionPointer, paramsPointer)
+                            }
+                        }
+                        continuation.resume(
+                            returning: try Self.parse(Self.take(raw)))
+                    } catch {
+                        continuation.resume(throwing: error)
+                    }
                 }
             }
+        } onCancel: {
+            box.cancel()
         }
     }
 

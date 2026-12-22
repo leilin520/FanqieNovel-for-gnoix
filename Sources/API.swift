@@ -82,6 +82,11 @@ enum API {
         private struct Entry: Codable {
             var at: Double
             var works: [Work]
+            // 弱结果标记（垫底热门补齐的分类）：条数被垫到
+            // 20+ 也不算强结果，TTL 仍按弱结果算。旧缓存
+            // 文件无此键，Optional 解码为 nil 按强结果处理，
+            // 过期一轮后即被新标记覆盖。
+            var weak: Bool?
         }
         private let lock = NSLock()
         private var mem: [String: Entry] = [:]
@@ -110,20 +115,26 @@ enum API {
             guard let e = mem[key], !e.works.isEmpty else { return nil }
             let age = Date().timeIntervalSince1970 - e.at
             if age > 24 * 3600 { mem[key] = nil; return nil }
-            let ttl = e.works.count >= 20
+            let ttl = (e.works.count >= 20 && e.weak != true)
                 ? baseTTL : min(baseTTL, 300)
             return (e.works, age < ttl)
         }
-        func set(_ key: String, _ works: [Work]) {
+        /// weak：垫底补齐的弱结果，TTL 缩短（见 get）。
+        /// force：下拉刷新真拉到的结果强制覆盖，哪怕条数
+        /// 比旧的垫底强缓存少——否则刷新换出的新内容
+        /// 存不进去，下次进来又变回旧列表。
+        func set(_ key: String, _ works: [Work],
+                 weak: Bool = false, force: Bool = false) {
             guard !works.isEmpty else { return }
             lock.lock()
             loadDiskLocked()
-            if let old = mem[key], old.works.count >= 20,
-               works.count < 20 {
+            if !force, let old = mem[key], old.works.count >= 20,
+               old.weak != true, works.count < 20 {
                 lock.unlock(); return
             }
             mem[key] = Entry(at: Date().timeIntervalSince1970,
-                             works: Array(works.prefix(150)))
+                             works: Array(works.prefix(150)),
+                             weak: weak ? true : nil)
             if mem.count > 80 {
                 let sorted = mem.sorted { $0.value.at < $1.value.at }
                 for (k, _) in sorted.prefix(mem.count - 80) {
@@ -206,8 +217,9 @@ enum API {
 
     /// 一波并行任务：各路完成即由任务内部合并推送；累计达到
     /// target 后取消剩余。注意签名核心是串行队列（Core.swift），
-    /// 已入队的核心调用取消不掉——签名路靠分波控制提交量，
-    /// 真并行只对网络路（轻量搜索/分类榜/web）有效。
+    /// 已入队未执行的调用在轮到时按取消标记跳过（见 Core），
+    /// 但签名路仍靠分波控制提交量，真并行只对网络路
+    /// （轻量搜索/分类榜/web）有效。
     /// 返回各路是否成功（成功含 0 结果，搜索报错语义靠它）。
     @discardableResult
     static func runWave(_ jobs: [@Sendable () async -> Bool],
@@ -914,9 +926,11 @@ enum API {
         let merger = WorksMerger(rankKeyword: keyword) { list in
             onProgress?(filterAuthor(list, keyword, authorMode))
         }
+        var seedIds = Set<String>()
         if !forceRefresh,
            let cached = WorksCache.shared.get(cacheKey, baseTTL: 600) {
             if cached.fresh { return cached.works }
+            seedIds = Set(cached.works.map(\.id))
             merger.add(cached.works)
         }
         let jobs: [@Sendable () async -> Bool] = [
@@ -960,8 +974,12 @@ enum API {
                 throw Err.searchBlocked
             }
         }
-        if !Task.isCancelled, oks.contains(true) {
-            WorksCache.shared.set(cacheKey, result)
+        // 无新条目不续命过期种子（同 tagWorks）；强制刷新
+        // 真拉到的结果强制覆盖旧缓存
+        if !Task.isCancelled, oks.contains(true),
+           result.contains(where: { !seedIds.contains($0.id) }) {
+            WorksCache.shared.set(cacheKey, result,
+                                  force: forceRefresh)
         }
         return result
     }
@@ -975,9 +993,11 @@ enum API {
         let cacheKey = "search|manga|\(keyword)"
         let merger = WorksMerger(rankKeyword: keyword,
                                  onProgress: onProgress)
+        var seedIds = Set<String>()
         if !forceRefresh,
            let cached = WorksCache.shared.get(cacheKey, baseTTL: 600) {
             if cached.fresh { return cached.works }
+            seedIds = Set(cached.works.map(\.id))
             merger.add(cached.works)
         }
         let lastError = ErrorBox()
@@ -1005,8 +1025,10 @@ enum API {
            let error = lastError.error {
             throw error
         }
-        if !Task.isCancelled, oks.contains(true) {
-            WorksCache.shared.set(cacheKey, result)
+        if !Task.isCancelled, oks.contains(true),
+           result.contains(where: { !seedIds.contains($0.id) }) {
+            WorksCache.shared.set(cacheKey, result,
+                                  force: forceRefresh)
         }
         return result
     }
@@ -1026,29 +1048,42 @@ enum API {
         let query = tag == "全部" ? group : tag
         let cacheKey = "tag|\(kind.rawValue)|\(group)|\(tag)|\(page)"
         let merger = WorksMerger(onProgress: onProgress)
+        // 过期缓存只作渐进显示的种子；记下种子 id，聚合完
+        // 若一条新条目都没有（源全挂/只回种子本身），不写
+        // 缓存续命——否则过期条目每轮被种子自己刷新时间戳，
+        // 永远钉死换不出新内容，下次进来继续后台真拉。
+        var seedIds = Set<String>()
         if !forceRefresh,
            let cached = WorksCache.shared.get(
                cacheKey, baseTTL: page == 0 ? 3600 : 1800) {
             if cached.fresh { return cached.works }
+            seedIds = Set(cached.works.map(\.id))
             merger.add(cached.works)
         }
         let keywords = expandKeywords(kind: kind, group: group,
                                       query: query)
+        let padded: Bool
         switch kind {
         case .novel:
-            await fillNovelTag(merger: merger, keywords: keywords,
-                               query: query, page: page)
+            padded = await fillNovelTag(merger: merger,
+                                        keywords: keywords,
+                                        query: query, page: page)
         case .manga:
-            await fillMangaTag(merger: merger, keywords: keywords,
-                               query: query, page: page)
+            padded = await fillMangaTag(merger: merger,
+                                        keywords: keywords,
+                                        query: query, page: page)
         case .drama:
-            await fillDramaTag(merger: merger, keywords: keywords,
-                               query: query, page: page)
+            padded = await fillDramaTag(merger: merger,
+                                        keywords: keywords,
+                                        query: query, page: page)
         }
         if Task.isCancelled { return merger.snapshot }
         let result = Array(merger.snapshot.prefix(150))
         if result.isEmpty { throw Err.emptyResult }
-        WorksCache.shared.set(cacheKey, result)
+        if result.contains(where: { !seedIds.contains($0.id) }) {
+            WorksCache.shared.set(cacheKey, result, weak: padded,
+                                  force: forceRefresh)
+        }
         return result
     }
 
@@ -1070,9 +1105,11 @@ enum API {
         return idx
     }
 
+    /// 返回是否动用了热门垫底补齐（弱结果，缓存 TTL 缩短）
     private static func fillNovelTag(merger: WorksMerger,
                                      keywords: [String],
-                                     query: String, page: Int) async {
+                                     query: String,
+                                     page: Int) async -> Bool {
         // 第一波：分类榜（网络）+ 签名主词（核心）+ 轻量主词
         // （网络）并行，先回的先显示
         let rankJob: @Sendable () async -> Bool = {
@@ -1158,7 +1195,9 @@ enum API {
             }
         }
         // 仍 <20：热门榜相关条目补齐，实在不够热门垫底到约 40
+        var padded = false
         if merger.count < 20, page == 0, !Task.isCancelled {
+            padded = true
             let pool = WorksMerger(cap: 300)
             _ = await runWave([
                 {
@@ -1186,11 +1225,13 @@ enum API {
                 merger.add(Array(pool.snapshot.prefix(40)))
             }
         }
+        return padded
     }
 
     private static func fillMangaTag(merger: WorksMerger,
                                      keywords: [String],
-                                     query: String, page: Int) async {
+                                     query: String,
+                                     page: Int) async -> Bool {
         // 第一波：签名主词（核心，弱标签多拉一页）+ 轻量主词
         // （网络）+ bookmall 相关过滤（缓存命中时零请求）并行
         let bookmallJob: @Sendable () async -> Bool = {
@@ -1279,16 +1320,20 @@ enum API {
             }
         }
         // 仍 <20：bookmall 全量垫底补齐到约 40（相关条目已在前）
+        var padded = false
         if merger.count < 20, page == 0, !Task.isCancelled,
            let list = try? await bookmallWorks(
                tabType: 9, kind: .manga, genre: nil) {
+            padded = true
             merger.add(Array(list.prefix(40)))
         }
+        return padded
     }
 
     private static func fillDramaTag(merger: WorksMerger,
                                      keywords: [String],
-                                     query: String, page: Int) async {
+                                     query: String,
+                                     page: Int) async -> Bool {
         // 第一波：筛选真接口（选项精确/近义/模糊匹配标签，
         // 旧版只认精确同名，弱分类直接落空）与主词轻量搜索并行
         let filterJob: @Sendable () async -> Bool = {
@@ -1370,8 +1415,10 @@ enum API {
             }
         }
         // 仍 <20：排行榜相关条目补齐，实在不够热门垫底到约 40
+        var padded = false
         if merger.count < 20, page == 0, !Task.isCancelled,
            let list = try? await dramaRank() {
+            padded = true
             merger.add(list.filter {
                 matches($0, Array(keywords.prefix(8)))
             })
@@ -1379,6 +1426,7 @@ enum API {
                 merger.add(Array(list.prefix(40)))
             }
         }
+        return padded
     }
 
     private static func filterAuthor(_ list: [Work], _ keyword: String, _ authorMode: Bool) -> [Work] {
@@ -1511,9 +1559,11 @@ enum API {
         let cacheKey = "search|drama|\(keyword)"
         let merger = WorksMerger(rankKeyword: keyword,
                                  onProgress: onProgress)
+        var seedIds = Set<String>()
         if cacheable, !forceRefresh,
            let cached = WorksCache.shared.get(cacheKey, baseTTL: 600) {
             if cached.fresh { return cached.works }
+            seedIds = Set(cached.works.map(\.id))
             let fresh = merger.add(cached.works)
             if !fresh.isEmpty { onBatch?(fresh) }
         }
@@ -1562,8 +1612,10 @@ enum API {
         }
         let result = merger.snapshot
         if !result.isEmpty {
-            if cacheable, !Task.isCancelled {
-                WorksCache.shared.set(cacheKey, result)
+            if cacheable, !Task.isCancelled,
+               result.contains(where: { !seedIds.contains($0.id) }) {
+                WorksCache.shared.set(cacheKey, result,
+                                      force: forceRefresh)
             }
             return result
         }

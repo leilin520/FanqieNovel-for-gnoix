@@ -182,9 +182,10 @@ struct ShelfView: View {
     @State private var direct: DirectOpen?
     @State private var openingId: String?
     @State private var openError: String?
-    // 长按菜单「查看详情」的跳转目标（菜单里直接放
-    // NavigationLink 部分系统版本不跳转，走状态驱动）
-    @State private var detailWork: Work?
+    // 长按菜单「查看详情」：直接追加到 Root 的导航 path
+    // （iOS 16 无 item 版导航目标 API；走 path 才能
+    // 让 Root 顶栏胶囊按 path.isEmpty 隐藏，与书城进详情一致）
+    @Binding var path: [Work]
     private var organizing: Bool { store.organizeShelf }
 
     struct DirectOpen: Identifiable {
@@ -283,9 +284,6 @@ struct ShelfView: View {
             ReaderView(work: d.work, chapters: d.chapters,
                        start: d.start, startPosition: d.position,
                        startSeconds: d.seconds)
-        }
-        .navigationDestination(item: $detailWork) { w in
-            DetailView(work: w)
         }
         .alert("打开失败", isPresented: Binding(
             get: { openError != nil },
@@ -398,7 +396,7 @@ struct ShelfView: View {
     @ViewBuilder
     private func shelfMenu(_ item: ShelfItem) -> some View {
         Button {
-            detailWork = item.work
+            path.append(item.work)
         } label: {
             Label("查看详情", systemImage: "info.circle")
         }

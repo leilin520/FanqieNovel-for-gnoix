@@ -1883,10 +1883,16 @@ struct DramaPlayer: View {
     @State private var seekSeq = 0
     // 上次落盘的播放秒数（播放中约 5 秒节流存一次）
     @State private var lastSavedSeconds: Double = 0
+    // 本集是否真正起播过：加载中退出时 currentTime 是 0/无效，
+    // 不能把已存的恢复秒数覆盖成 0
+    @State private var hasStarted = false
+    // 当前加载任务：退出时取消，迟到结果不再起播
+    @State private var loadTask: Task<Void, Never>?
 
     /// 播放秒数落盘（书架直达恢复用）。播到片尾记 0，
     /// 下次打开从头播，不停在结束画面。
     private func saveSeconds(_ t: Double, force: Bool = false) {
+        guard t.isFinite, t >= 0 else { return }
         let v = (duration > 0 && t >= duration - 1) ? 0 : t
         guard force || abs(v - lastSavedSeconds) >= 5 else { return }
         lastSavedSeconds = v
@@ -1900,7 +1906,7 @@ struct DramaPlayer: View {
                 ProgressView()
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if let error {
-                LoadStateView(message: error) { Task { await load() } }
+                LoadStateView(message: error) { startLoad() }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if let player {
                 ZStack {
@@ -1914,19 +1920,30 @@ struct DramaPlayer: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color.black)
-        .task(id: chapter.id) { await load() }
+        .task(id: chapter.id) { startLoad() }
         .onChange(of: chromeVisible) { visible in
             // 自动隐藏把控件移除时 Slider 的 onEditingChanged(false)
             // 可能不回调，isSeeking 卡 true 进度条就冻结；这里收尾
             if !visible, isSeeking { finishSeek() }
         }
         .onDisappear {
-            // 退出前补记确切秒数（节流可能差 <5 秒）
-            if let t = player?.currentTime().seconds, t.isFinite {
+            // 先作废代次并取消加载：迟到的取流/seek 回调
+            // 发现代次过期直接返回，退出后不再起播出声
+            loadSeq += 1
+            loadTask?.cancel()
+            loadTask = nil
+            // 退出前补记确切秒数（节流可能差 <5 秒）；
+            // 未起播（加载中退出）不存，免得 0 覆盖已存进度
+            if hasStarted,
+               let t = player?.currentTime().seconds, t.isFinite {
                 saveSeconds(t, force: true)
             }
-            player?.pause()
+            hasStarted = false
+            isPlaying = false
             removeObserver()
+            player?.pause()
+            player?.replaceCurrentItem(with: nil)
+            player = nil
         }
         .fullScreenCover(isPresented: $fullscreen,
                          onDismiss: { layerTick += 1 }) {
@@ -2109,11 +2126,12 @@ struct DramaPlayer: View {
             player.pause()
             isPlaying = false
             let t = player.currentTime().seconds
-            if t.isFinite { saveSeconds(t, force: true) }
+            if hasStarted, t.isFinite { saveSeconds(t, force: true) }
         } else {
             if duration > 0, currentTime >= duration - 0.5 {
                 player.seek(to: .zero)
             }
+            hasStarted = true
             player.rate = Float(rate)
             isPlaying = true
         }
@@ -2127,6 +2145,13 @@ struct DramaPlayer: View {
         observerBox.player = nil
     }
 
+    /// 启动一轮加载并取消上一轮（切集/重试/首次出现共用；
+    /// 退出时 onDisappear 取消它）
+    private func startLoad() {
+        loadTask?.cancel()
+        loadTask = Task { await load() }
+    }
+
     @MainActor private func load() async {
         // 代次守卫：重试中点下一集/连点切集时两个 load 并发，
         // 旧集的错误/结果不得盖新集，旧 player 不得残留同播
@@ -2135,7 +2160,7 @@ struct DramaPlayer: View {
         loading = true; error = nil
         // 切集先清上一集的时间/方向，控件不显示旧集数据
         currentTime = 0; duration = 0; isLandscape = false
-        isSeeking = false; isPlaying = false
+        isSeeking = false; isPlaying = false; hasStarted = false
         onBlocked()
         player?.pause()
         removeObserver()
@@ -2175,7 +2200,12 @@ struct DramaPlayer: View {
                 }
                 guard seq == loadSeq else { return }
             }
+            guard seq == loadSeq, !Task.isCancelled else {
+                p.pause()
+                return
+            }
             lastSavedSeconds = resume
+            hasStarted = true
             p.rate = Float(rate)
             isPlaying = true
             onPlaying()
@@ -2244,6 +2274,8 @@ struct DramaPlayer: View {
                 }
             }
         } catch {
+            // 被取消（切集/退出）不是播放失败，不显错误页
+            if error is CancellationError { return }
             guard seq == loadSeq else { return }
             self.error = error.localizedDescription
         }

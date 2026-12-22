@@ -339,7 +339,7 @@ struct CategoryStoreView: View {
                     TextField("搜索\(kind.title)", text: $keyword)
                         .submitLabel(.search)
                         .focused($searchFocused)
-                        .onSubmit { run { await search() } }
+                        .onSubmit { submitSearch() }
                     if !keyword.isEmpty {
                         Button { keyword = "" } label: {
                             Image(systemName: "xmark.circle.fill")
@@ -350,7 +350,7 @@ struct CategoryStoreView: View {
                 }
                 .padding(.horizontal, 12).padding(.vertical, 10)
                 .background(Color.secondary.opacity(0.12), in: Capsule())
-                Button("搜索") { run { await search() } }
+                Button("搜索") { submitSearch() }
                     .buttonStyle(.borderedProminent)
             }
             .padding(.horizontal, 16)
@@ -392,7 +392,7 @@ struct CategoryStoreView: View {
                         WorkListView(works: works, grid: $grid)
                         if !searching && hasMore && !supplementing {
                             Button {
-                                run { await loadMore() }
+                                startLoadMore()
                             } label: {
                                 if loadingMore {
                                     ProgressView()
@@ -404,7 +404,7 @@ struct CategoryStoreView: View {
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 10)
                             .onAppear {
-                                run { await loadMore() }
+                                startLoadMore()
                             }
                         }
                     }
@@ -468,6 +468,23 @@ struct CategoryStoreView: View {
     private func run(_ op: @escaping @MainActor () async -> Void) {
         activeTask?.cancel()
         activeTask = Task { await op() }
+    }
+
+    /// 空关键词点搜索/回车直接忽略：不能走 run 先把正在
+    /// 补量的聚合任务取消掉再发现关键词为空
+    private func submitSearch() {
+        guard !keyword.trimmingCharacters(in: .whitespaces).isEmpty
+        else { return }
+        run { await search() }
+    }
+
+    /// 加载更多不走 run：onAppear 自动触发与点按会重复进来，
+    /// run 会把正在跑的 loadMore 自己取消掉，随后被判到底。
+    /// 已在加载直接忽略（不取消）；新任务接管 activeTask，
+    /// 之后切标签/搜索仍能取消它。
+    private func startLoadMore() {
+        guard !loadingMore else { return }
+        activeTask = Task { await loadMore() }
     }
 
     /// 刷新（下拉/刷新按钮/重试）：绕过缓存重新聚合，
@@ -557,22 +574,26 @@ struct CategoryStoreView: View {
         loadingMore = true
         let seq = loadSeq
         let next = loadedPage + 1
-        if let list = try? await API.tagWorks(kind: kind,
-                                              group: group.name,
-                                              tag: effectiveTag,
-                                              page: next),
-           seq == loadSeq {
-            var seen = Set(works.map(\.id))
-            let fresh = list.filter { seen.insert($0.id).inserted }
-            if fresh.isEmpty {
-                hasMore = false
+        let list = try? await API.tagWorks(kind: kind,
+                                           group: group.name,
+                                           tag: effectiveTag,
+                                           page: next)
+        // 被取消（切标签/刷新）或代次已换：不判到底、不追加，
+        // 取消返回的半成品快照不能当「无新增」
+        if seq == loadSeq, !Task.isCancelled {
+            if let list {
+                var seen = Set(works.map(\.id))
+                let fresh = list.filter { seen.insert($0.id).inserted }
+                if fresh.isEmpty {
+                    hasMore = false
+                } else {
+                    works.append(contentsOf: fresh)
+                    loadedPage = next
+                    hasMore = fresh.count >= 10
+                }
             } else {
-                works.append(contentsOf: fresh)
-                loadedPage = next
-                hasMore = fresh.count >= 10
+                hasMore = false
             }
-        } else if seq == loadSeq {
-            hasMore = false
         }
         if seq == loadSeq { loadingMore = false }
     }
