@@ -93,7 +93,8 @@ struct ReaderView: View {
                     DramaPlayer(work: work, chapter: current,
                                 chromeVisible: showChrome,
                                 onPlaying: { scheduleChromeHide() },
-                                onBlocked: { showChromeNow() })
+                                onBlocked: { showChromeNow() },
+                                onInteract: { scheduleChromeHide() })
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -278,6 +279,7 @@ struct NovelReader: View {
     // 拖动翻页每帧重算会卡，输入不变直接复用
     final class PageCache { var key = ""; var pages: [[String]] = [] }
     @State private var pageCache = PageCache()
+    @State private var loadSeq = 0
 
     private var rs: ReaderSettings { store.settings.reader }
     private var bgColors: [Color] {
@@ -556,15 +558,18 @@ struct NovelReader: View {
             + "\(rs.paragraphSpacing)|\(rs.indentChars)|\(rs.alignIndex)|"
             + "\(rs.fontWeightIndex)|\(rs.marginLeft)|\(rs.marginRight)|"
             + "\(rs.marginTop)|\(rs.marginBottom)|\(rs.chapterTop)|"
-            + "\(rs.titleScale)|\(rs.titleBottom)|\(separatorCount)"
+            + "\(rs.titleScale)|\(rs.titleBottom)|\(separatorCount)|\(locked)"
         if pageCache.key == key { return pageCache.pages }
 
         let textWidth = max(60, pageSize.width - rs.marginLeft
                             - rs.marginRight)
         // -4 安全边：UILabel 实际高与 boundingRect 可能差几 pt，
         // 防末行被裁；仍只剩不到一行空白
+        // locked 末页额外渲染试读提示（footnote + 上距 16，约 36pt），
+        // 不预留会被裁；锁定章是短预览，每页都扣也无妨
         let capacity = max(80, pageSize.height - rs.chapterTop
-                           - rs.marginTop - rs.marginBottom - 4)
+                           - rs.marginTop - rs.marginBottom - 4
+                           - (locked ? 40 : 0))
         let gap: CGFloat = separatorCount > 0
             ? CGFloat(separatorCount) * 0.5
                 + CGFloat(max(0, separatorCount - 1)) * 3
@@ -577,6 +582,9 @@ struct NovelReader: View {
         var used = measuredHeight(displayTitle, width: textWidth,
                                   title: true)
             + CGFloat(rs.titleBottom)
+        // 当前页还压着标题（首屏）：剩余不足一行时标题独占一页，
+        // 不能强塞正文（溢出被裁的字下一页不会重现，等于丢字）
+        var titlePending = true
         var queue = paras
         while !queue.isEmpty {
             let para = queue.removeFirst()
@@ -590,12 +598,12 @@ struct NovelReader: View {
             // 整段装不下：切分填满本页剩余高度
             let remain = capacity - used - lead
             if remain < lineHeight {
-                // 剩余不到一行：整段进下一页（本页为空则强制切，
-                // 防死循环）
-                if !page.isEmpty {
+                // 剩余不到一行：整段进下一页
+                if !page.isEmpty || titlePending {
                     pages.append(page)
                     page = []
                     used = 0
+                    titlePending = false
                     queue.insert(para, at: 0)
                     continue
                 }
@@ -615,14 +623,17 @@ struct NovelReader: View {
                 }
             }
             if take <= 0 {
-                if !page.isEmpty {
+                if !page.isEmpty || titlePending {
                     pages.append(page)
                     page = []
                     used = 0
+                    titlePending = false
                     queue.insert(para, at: 0)
                     continue
                 }
-                take = min(chars.count, 20)
+                // 空页也塞不下一行（极端边距/横屏矮屏）：只塞 1 字
+                // 保证进展，溢出最小（旧强塞 20 字必裁字丢字）
+                take = 1
             }
             if take >= chars.count {
                 page.append(para)
@@ -633,6 +644,7 @@ struct NovelReader: View {
             pages.append(page)
             page = []
             used = 0
+            titlePending = false
         }
         if !page.isEmpty || pages.isEmpty { pages.append(page) }
         pageCache.key = key
@@ -719,7 +731,22 @@ struct NovelReader: View {
                     syncPageFraction(pages.count)
                 }
             }
-            .onChange(of: geo.size) { size in pageSize = size }
+            .onChange(of: geo.size) { size in
+                pageSize = size
+                // 短章分页前后都是 1 页，pages.count 不变化，
+                // 只靠 count 变化消费落末页/进度恢复会残留到
+                // 之后改字号时突然跳页；尺寸就绪后按新尺寸
+                // 重算页数再应用一次
+                DispatchQueue.main.async {
+                    // 只消费待恢复状态，不做页数锚定（那条路由
+                    // pages.count 变化走），免得每次尺寸变化都跳页
+                    if pendingFraction != nil
+                        || (startAtLastPage
+                            && appliedLastFor != chapter.id) {
+                        applyPendingPage(paginate().count)
+                    }
+                }
+            }
             .onChange(of: pages.count) { count in
                 applyPendingPage(count)
                 syncPageFraction(count)
@@ -736,9 +763,12 @@ struct NovelReader: View {
         // 落末页/进度恢复，等正文就绪后 count 变化再应用
         guard count > 0, pageSize.width > 50,
               !loading, !paras.isEmpty else { return }
-        if startAtLastPage, appliedLastFor != chapter.id {
+        // pendingFraction 是刚发生的模式切换，先于落末页：
+        // 滚动模式进上一章从未消费落末页，之后切分页不能
+        // 无视当前滚动位置直接跳末页
+        if pendingFraction == nil,
+           startAtLastPage, appliedLastFor != chapter.id {
             appliedLastFor = chapter.id
-            pendingFraction = nil
             pageIndex = count - 1
             return
         }
@@ -1046,24 +1076,27 @@ struct NovelReader: View {
         }
     }
 
-    private func load() async {
+    @MainActor private func load() async {
         let chapterId = chapter.id
+        // 代次守卫：chapter 是结构体副本，拿它和 chapterId 比
+        // 恒相等挡不住旧章；快速连翻时旧章结果不得覆盖新章
+        loadSeq += 1
+        let seq = loadSeq
         loading = true; error = nil
         paras = []; displayTitle = ""; chapterFraction = 0
         pageIndex = 0; dragX = 0; appliedLastFor = nil
         do {
             let r = try await API.novelContent(itemId: chapterId,
                                                bookId: work.id)
-            // 快速连翻章节时旧章结果不得覆盖新章
-            guard chapter.id == chapterId else { return }
+            guard seq == loadSeq else { return }
             // 签名核心取到全文时 locked=false；只有回退 SSR 预览才提示
             title = r.title; text = r.text; locked = r.locked
             reprocess()
         } catch {
-            guard chapter.id == chapterId else { return }
+            guard seq == loadSeq else { return }
             self.error = error.localizedDescription
         }
-        if chapter.id == chapterId { loading = false }
+        if seq == loadSeq { loading = false }
     }
 }
 
@@ -1484,6 +1517,7 @@ struct MangaReader: View {
     @State private var pages: [API.MangaPage] = []
     @State private var error: String?
     @State private var loading = true
+    @State private var loadSeq = 0
 
     var body: some View {
         Group {
@@ -1508,15 +1542,20 @@ struct MangaReader: View {
         .task(id: chapter.id) { await load() }
     }
 
-    private func load() async {
+    @MainActor private func load() async {
+        loadSeq += 1
+        let seq = loadSeq
         loading = true; error = nil
         do {
-            pages = try await API.mangaImages(itemId: chapter.id,
-                                              bookId: work.id)
+            let list = try await API.mangaImages(itemId: chapter.id,
+                                                 bookId: work.id)
+            guard seq == loadSeq else { return }
+            pages = list
         } catch {
+            guard seq == loadSeq else { return }
             self.error = error.localizedDescription
         }
-        loading = false
+        if seq == loadSeq { loading = false }
     }
 }
 
@@ -1652,6 +1691,8 @@ struct DramaPlayer: View {
     var chromeVisible: Bool = true
     var onPlaying: () -> Void = {}
     var onBlocked: () -> Void = {}
+    // 操作控件（拖进度/暂停/倍速）时重置上下栏自动隐藏计时
+    var onInteract: () -> Void = {}
     @State private var player: AVPlayer?
     @State private var error: String?
     @State private var loading = true
@@ -1672,6 +1713,9 @@ struct DramaPlayer: View {
         weak var player: AVPlayer?
     }
     @State private var observerBox = ObserverBox()
+    // 切集/重试代次：旧 load 的结果/错误不得盖新集
+    @State private var loadSeq = 0
+    @State private var seekSeq = 0
 
     var body: some View {
         Group {
@@ -1694,6 +1738,11 @@ struct DramaPlayer: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color.black)
         .task(id: chapter.id) { await load() }
+        .onChange(of: chromeVisible) { visible in
+            // 自动隐藏把控件移除时 Slider 的 onEditingChanged(false)
+            // 可能不回调，isSeeking 卡 true 进度条就冻结；这里收尾
+            if !visible, isSeeking { finishSeek() }
+        }
         .onDisappear {
             player?.pause()
             removeObserver()
@@ -1754,6 +1803,7 @@ struct DramaPlayer: View {
                             id: \.self) { r in
                         Button {
                             rate = r
+                            onInteract()
                             if isPlaying {
                                 player?.rate = Float(r)
                             }
@@ -1797,14 +1847,12 @@ struct DramaPlayer: View {
                     set: { seekValue = $0 }),
                        in: 0...max(1, duration),
                        onEditingChanged: { editing in
+                           onInteract()
                            if editing {
                                isSeeking = true
                                seekValue = currentTime
                            } else {
-                               isSeeking = false
-                               player?.seek(
-                                   to: CMTime(seconds: seekValue,
-                                              preferredTimescale: 600))
+                               finishSeek()
                            }
                        })
                     .tint(.white)
@@ -1849,7 +1897,31 @@ struct DramaPlayer: View {
         return String(format: "%02d:%02d", total / 60, total % 60)
     }
 
+    /// 松手 seek：完成前保持 isSeeking，观察者不把进度条
+    /// 写回旧位置（回弹）；容差 1 秒内落点不差数秒
+    private func finishSeek() {
+        guard isSeeking else { return }
+        seekSeq += 1
+        let seq = seekSeq
+        let target = seekValue
+        guard let player else { isSeeking = false; return }
+        player.seek(to: CMTime(seconds: target,
+                               preferredTimescale: 600),
+                    toleranceBefore: CMTime(seconds: 1,
+                                            preferredTimescale: 600),
+                    toleranceAfter: CMTime(seconds: 1,
+                                           preferredTimescale: 600)) { _ in
+            DispatchQueue.main.async {
+                if seq == seekSeq {
+                    currentTime = target
+                    isSeeking = false
+                }
+            }
+        }
+    }
+
     private func togglePlay() {
+        onInteract()
         guard let player else { return }
         if isPlaying {
             player.pause()
@@ -1871,36 +1943,56 @@ struct DramaPlayer: View {
         observerBox.player = nil
     }
 
-    private func load() async {
+    @MainActor private func load() async {
+        // 代次守卫：重试中点下一集/连点切集时两个 load 并发，
+        // 旧集的错误/结果不得盖新集，旧 player 不得残留同播
+        loadSeq += 1
+        let seq = loadSeq
         loading = true; error = nil
+        // 切集先清上一集的时间/方向，控件不显示旧集数据
+        currentTime = 0; duration = 0; isLandscape = false
+        isSeeking = false; isPlaying = false
         onBlocked()
         player?.pause()
         removeObserver()
         do {
             let url = try await API.dramaPlayURL(seriesId: work.id, vid: chapter.id)
+            guard seq == loadSeq else { return }
             let asset = AVURLAsset(url: url, options: [
                 "AVURLAssetHTTPHeaderFieldsKey": [
                     "User-Agent": API.ua,
                     "Referer": "https://fanqienovel.com/",
                 ],
             ])
-            guard !Task.isCancelled else { return }
             let item = AVPlayerItem(asset: asset)
             let p = AVPlayer(playerItem: item)
             player = p
+            error = nil
             p.rate = Float(rate)
             isPlaying = true
             onPlaying()
             // 视频方向：横屏全屏旋转，竖屏竖屏全屏
-            Task {
+            Task { @MainActor in
+                // 方向结果只认当前集；naturalSize 为 0（HLS 常见）
+                // 时回退 presentationSize，别把横屏剧判竖屏
                 if let track = try? await asset.loadTracks(
                     withMediaType: .video).first,
                    let size = try? await track.load(.naturalSize),
                    let transform = try? await track.load(
                     .preferredTransform) {
+                    guard seq == loadSeq else { return }
                     let rect = CGRect(origin: .zero, size: size)
                         .applying(transform)
-                    isLandscape = abs(rect.width) > abs(rect.height)
+                    if rect.width != 0, rect.height != 0 {
+                        isLandscape = abs(rect.width) > abs(rect.height)
+                    } else {
+                        // presentationSize 同步读（可能仍为 0，
+                        // 那就保持竖屏默认，真机再看）
+                        let pres = item.presentationSize
+                        if pres.width != 0, pres.height != 0 {
+                            isLandscape = pres.width > pres.height
+                        }
+                    }
                 }
             }
             observerBox.player = p
@@ -1921,13 +2013,16 @@ struct DramaPlayer: View {
             }
             // AVPlayerItem 自身失败（签名过期/403/编码不支持）不会抛错，
             // 轮询 status 把失败显出来给重试入口，避免黑屏死路
-            Task {
+            Task { @MainActor in
                 for _ in 0..<30 {
                     try? await Task.sleep(nanoseconds: 500_000_000)
                     if item.status == .failed {
-                        if player?.currentItem === item {
+                        if seq == loadSeq,
+                           player?.currentItem === item {
                             error = item.error?.localizedDescription
                                 ?? "播放失败，点重试或换一集"
+                            // 全屏里看不到错误页，先退全屏
+                            fullscreen = false
                             onBlocked()
                         }
                         break
@@ -1936,8 +2031,9 @@ struct DramaPlayer: View {
                 }
             }
         } catch {
+            guard seq == loadSeq else { return }
             self.error = error.localizedDescription
         }
-        loading = false
+        if seq == loadSeq { loading = false }
     }
 }

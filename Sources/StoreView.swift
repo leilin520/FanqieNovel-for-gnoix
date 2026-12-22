@@ -254,10 +254,13 @@ struct CategoryStoreView: View {
     @State private var works: [Work] = []
     @State private var loading = false
     @State private var error: String?
-    @State private var categories: [API.Category] = []
     @State private var showTagSheet = false
     // 请求序号：连点标签/搜索时慢请求后完成不得覆盖新选择
     @State private var loadSeq = 0
+    // 下拉加载更多：已加载批数 / 是否还有更多 / 加载中
+    @State private var loadedPage = 0
+    @State private var hasMore = true
+    @State private var loadingMore = false
     @FocusState private var searchFocused: Bool
 
     private var groups: [TagGroup] { CategoryTags.groups(for: kind) }
@@ -373,6 +376,23 @@ struct CategoryStoreView: View {
                             .foregroundColor(.secondary)
                             .padding(.horizontal, 16)
                         WorkListView(works: works, grid: $grid)
+                        if !searching && hasMore {
+                            Button {
+                                Task { await loadMore() }
+                            } label: {
+                                if loadingMore {
+                                    ProgressView()
+                                } else {
+                                    Text("加载更多")
+                                        .font(.subheadline)
+                                }
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 10)
+                            .onAppear {
+                                Task { await loadMore() }
+                            }
+                        }
                     }
                 }
                 .padding(.top, 4)
@@ -429,26 +449,24 @@ struct CategoryStoreView: View {
         Task { await load() }
     }
 
-    private func reload() async {
+    @MainActor private func reload() async {
         if searching { await search() } else { await load() }
     }
 
-    private func load() async {
+    @MainActor private func load() async {
         loadSeq += 1
         let seq = loadSeq
         loading = true; error = nil
         do {
-            let list: [Work]
-            switch kind {
-            case .novel:
-                list = try await novelTagWorks(effectiveQuery)
-            case .manga:
-                list = try await API.searchManga(effectiveQuery)
-            case .drama:
-                list = try await API.searchDrama(effectiveQuery)
-            }
+            // 分类聚合补量（多关键词/多接口合并），不再单标签搜一轮
+            let list = try await API.tagWorks(kind: kind,
+                                              group: group.name,
+                                              tag: effectiveTag,
+                                              page: 0)
             guard seq == loadSeq else { return }
             works = list
+            loadedPage = 0
+            hasMore = list.count >= 20
         } catch {
             guard seq == loadSeq else { return }
             self.error = error.localizedDescription
@@ -457,7 +475,7 @@ struct CategoryStoreView: View {
         if seq == loadSeq { loading = false }
     }
 
-    private func search() async {
+    @MainActor private func search() async {
         let kw = keyword.trimmingCharacters(in: .whitespaces)
         guard !kw.isEmpty else { return }
         searchFocused = false
@@ -485,24 +503,32 @@ struct CategoryStoreView: View {
         if seq == loadSeq { loading = false }
     }
 
-    /// 小说点标签：先按标签名匹配分类榜（男/女频都试，男频
-    /// 优先），匹配不到或分类榜拉不到走关键词搜索。
-    private func novelTagWorks(_ tag: String) async throws -> [Work] {
-        if categories.isEmpty {
-            categories = (try? await API.categories()) ?? []
+    /// 下拉加载更多：聚合下一批（更深分页），去重追加；
+    /// 无新增即判定到底。
+    @MainActor private func loadMore() async {
+        guard !searching, hasMore, !loadingMore, !loading else {
+            return
         }
-        let exact = categories.filter { $0.name == tag }
-        let fuzzy = exact.isEmpty
-            ? categories.filter {
-                $0.name.contains(tag) || tag.contains($0.name)
+        loadingMore = true
+        let seq = loadSeq
+        let next = loadedPage + 1
+        if let list = try? await API.tagWorks(kind: kind,
+                                              group: group.name,
+                                              tag: effectiveTag,
+                                              page: next),
+           seq == loadSeq {
+            var seen = Set(works.map(\.id))
+            let fresh = list.filter { seen.insert($0.id).inserted }
+            if fresh.isEmpty {
+                hasMore = false
+            } else {
+                works.append(contentsOf: fresh)
+                loadedPage = next
+                hasMore = fresh.count >= 10
             }
-            : []
-        for cat in (exact + fuzzy).sorted(by: { $0.male && !$1.male }) {
-            if let list = try? await API.categoryBooks(cat),
-               !list.isEmpty {
-                return list
-            }
+        } else if seq == loadSeq {
+            hasMore = false
         }
-        return try await API.searchNovel(tag, authorMode: false)
+        loadingMore = false
     }
 }

@@ -314,6 +314,7 @@ struct SearchView: View {
     @State private var loading = false
     @State private var error: String?
     @State private var searched = false
+    @State private var searchSeq = 0
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
@@ -402,17 +403,23 @@ struct SearchView: View {
         .task { if hot.isEmpty { hot = await API.hotSearch() } }
     }
 
-    private func search() async {
+    @MainActor private func search() async {
         let kw = keyword.trimmingCharacters(in: .whitespaces)
         guard !kw.isEmpty else { return }
+        searchSeq += 1
+        let seq = searchSeq
         loading = true; error = nil; searched = true
         do {
-            results = try await API.searchNovel(kw, authorMode: authorMode)
+            let list = try await API.searchNovel(kw, authorMode: authorMode)
+            // 慢的旧搜索不得覆盖新搜索结果
+            guard seq == searchSeq else { return }
+            results = list
         } catch {
+            guard seq == searchSeq else { return }
             self.error = error.localizedDescription
             results = []
         }
-        loading = false
+        if seq == searchSeq { loading = false }
     }
 }
 
@@ -742,7 +749,7 @@ struct DetailView: View {
         }
     }
 
-    private func load() async {
+    @MainActor private func load() async {
         // 本地导入书不调接口，直接占位
         if isLocal { loading = false; error = nil; chapters = []; return }
         loading = true; error = nil

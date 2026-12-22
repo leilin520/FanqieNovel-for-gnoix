@@ -266,10 +266,11 @@ enum API {
     /// 分类书单：rank/category/list 全参数才通（缺 gender/rankMold 返回空），
     /// 标题作者简介为 dc027 字体 PUA 混淆，normalize 里已解码。
     static func categoryBooks(_ cat: Category, rankMold: Int = 2,
-                              limit: Int = 100) async throws -> [Work] {
+                              limit: Int = 100,
+                              offset: Int = 0) async throws -> [Work] {
         let gender = cat.male ? 1 : 0
         let url = web + "/api/rank/category/list?app_id=2503&rank_list_type=3"
-            + "&offset=0&limit=\(limit)&category_id=\(cat.id)"
+            + "&offset=\(offset)&limit=\(limit)&category_id=\(cat.id)"
             + "&rank_version=&gender=\(gender)&rankMold=\(rankMold)"
         let data = try await json(url)
         let list = works(dicts((data["data"] as? [String: Any])?["book_list"]),
@@ -339,11 +340,12 @@ enum API {
     /// （只拉第一页 count=20 会漏掉大半结果，lei 实测搜不全）。
     /// 某页无新增且不是第一页就停，避免接口忽略 offset 时空转。
     static func signedSearch(_ keyword: String, genre: Int,
-                             pages: Int = 5) async throws -> [Work] {
+                             pages: Int = 5,
+                             startPage: Int = 0) async throws -> [Work] {
         let kind: WorkKind = genre == 1 ? .manga : .novel
         var found: [Work] = []
         var seen = Set<String>()
-        for page in 0..<max(1, pages) {
+        for page in startPage..<(startPage + max(1, pages)) {
             let data: [String: Any]
             do {
                 data = try await FanqieCore.shared.fanqieRequest(
@@ -356,14 +358,14 @@ enum API {
                             "search_source": "0",
                             "user_is_login": "0"])
             } catch {
-                if page == 0 { throw error }
+                if page == startPage { throw error }
                 break
             }
             var pageFound: [Work] = []
             collectBookData(data, kind: kind, genre: genre,
                             into: &pageFound)
             let fresh = pageFound.filter { seen.insert($0.id).inserted }
-            if fresh.isEmpty, page > 0 { break }
+            if fresh.isEmpty, page > startPage { break }
             found.append(contentsOf: fresh)
             if found.count >= 120 { break }
         }
@@ -375,10 +377,12 @@ enum API {
     /// novel.snssdk 轻量搜索（回退路）：genre 0=小说 1=漫画（4=听书版，过滤）。
     /// 分页拉多页（offset 0…90）合并去重，精确书名排前，
     /// 避免只看第一页漏掉目标书。
-    static func snssdkSearch(_ keyword: String, genre: Int) async throws -> [Work] {
+    static func snssdkSearch(_ keyword: String, genre: Int,
+                             startOffset: Int = 0) async throws -> [Work] {
         var all: [[String: Any]] = []
         var anyOK = false
-        for offset in stride(from: 0, through: 90, by: 10) {
+        for offset in stride(from: startOffset,
+                             through: startOffset + 90, by: 10) {
             let url = "https://novel.snssdk.com/api/novel/channel/homepage/search/search/v1/?aid=1967&q=\(enc(keyword))&offset=\(offset)"
             guard let d = try? await json(url) else { continue }
             anyOK = true
@@ -412,9 +416,20 @@ enum API {
     static func searchNovel(_ keyword: String, authorMode: Bool) async throws -> [Work] {
         // 1) 签名搜索 genre=0
         var signedEmpty = false
-        if let list = try? await signedSearch(keyword, genre: 0) {
+        if let list = try? await signedSearch(keyword, genre: 0,
+                                              pages: 8) {
             if !list.isEmpty {
-                let filtered = filterAuthor(list, keyword, authorMode)
+                var merged = list
+                // 签名结果偏少时再合并轻量搜索补量，不直接返回
+                if merged.count < 40,
+                   let extra = try? await snssdkSearch(keyword,
+                                                       genre: 0) {
+                    var seen = Set(merged.map(\.id))
+                    merged.append(contentsOf: extra.filter {
+                        seen.insert($0.id).inserted
+                    })
+                }
+                let filtered = filterAuthor(merged, keyword, authorMode)
                 if !filtered.isEmpty || !authorMode { return filtered }
                 // 搜作者且签名结果无 author 字段被滤空：继续试下面两路，不直接死路
             }
@@ -448,12 +463,140 @@ enum API {
         throw Err.searchBlocked
     }
 
-    /// 漫画搜索：签名 genre=1，失败回退轻量搜索 genre=1
+    /// 漫画搜索：签名 genre=1 与轻量搜索 genre=1 合并去重。
+    /// 旧版签名只要非空就直接返回，搜「玄幻」签名只剩 1 条
+    /// 漫画（其余被 genre 过滤）就只显示 1 条；现在两路都拉。
     static func searchManga(_ keyword: String) async throws -> [Work] {
-        if let list = try? await signedSearch(keyword, genre: 1), !list.isEmpty {
-            return list
+        var out: [Work] = []
+        var seen = Set<String>()
+        var lastError: Error?
+        do {
+            let list = try await signedSearch(keyword, genre: 1,
+                                              pages: 8)
+            for w in list where seen.insert(w.id).inserted {
+                out.append(w)
+            }
+        } catch { lastError = error }
+        if out.count < 60 {
+            do {
+                let extra = try await snssdkSearch(keyword, genre: 1)
+                for w in extra where seen.insert(w.id).inserted {
+                    out.append(w)
+                }
+            } catch { if out.isEmpty { lastError = error } }
         }
-        return try await snssdkSearch(keyword, genre: 1)
+        if out.isEmpty, let lastError { throw lastError }
+        return out.sorted { a, b in
+            rank(a.title, keyword) < rank(b.title, keyword)
+        }
+    }
+
+    /// 分类标签聚合（书城内容补量，lei 2026-12-22：短剧 21 条、
+    /// 小说 17 条、漫画 1 条太少）。单标签词一轮搜索不够：
+    /// 多关键词（标签/标签+版块名/一级+标签/近义词）× 签名多页
+    /// + 轻量搜索 + bookmall/分类榜/筛选列表多接口合并去重；
+    /// page>0 为下拉加载更多的下一批（更深分页+更多关键词）。
+    static func tagWorks(kind: WorkKind, group: String,
+                         tag: String, page: Int = 0) async throws -> [Work] {
+        let query = tag == "全部" ? group : tag
+        var out: [Work] = []
+        var seen = Set<String>()
+        func add(_ list: [Work]) {
+            for w in list where seen.insert(w.id).inserted {
+                out.append(w)
+            }
+        }
+        // 近义/扩展词：标签词太窄时靠这些把同类内容拉进来
+        let synonyms: [String: [String]] = [
+            "玄幻": ["玄幻", "修仙", "东方玄幻", "玄幻脑洞", "异世大陆"],
+            "都市爱情": ["都市爱情", "都市言情", "甜宠", "豪门总裁", "闪婚"],
+            "都市异能": ["都市异能", "异能", "都市高武", "灵气复苏", "高武世界"],
+            "全部": [group, group + kind.title],
+        ]
+        var keywords = synonyms[query] ?? [query]
+        for extra in [query + kind.title, group + query,
+                      query + "热门", "热门" + query]
+        where !keywords.contains(extra) {
+            keywords.append(extra)
+        }
+        switch kind {
+        case .novel:
+            // 分类榜（精确匹配分类，男/女频 + 两种 rankMold）
+            if let cats = try? await categories() {
+                let exact = cats.filter { $0.name == query }
+                let fuzzy = exact.isEmpty ? cats.filter {
+                    $0.name.contains(query) || query.contains($0.name)
+                } : []
+                for cat in (exact + fuzzy)
+                    .sorted(by: { $0.male && !$1.male }).prefix(3) {
+                    for mold in [2, 1] {
+                        if let list = try? await categoryBooks(
+                            cat, rankMold: mold,
+                            offset: page * 100) { add(list) }
+                    }
+                }
+            }
+            for kw in keywords {
+                if out.count >= 120 { break }
+                if let list = try? await signedSearch(
+                    kw, genre: 0, pages: 4,
+                    startPage: page * 4) { add(list) }
+            }
+            if out.count < 60,
+               let list = try? await snssdkSearch(
+                   query, genre: 0,
+                   startOffset: page * 100) { add(list) }
+        case .manga:
+            for kw in keywords {
+                if out.count >= 120 { break }
+                if let list = try? await signedSearch(
+                    kw, genre: 1, pages: 4,
+                    startPage: page * 4) { add(list) }
+                if out.count < 60,
+                   let list = try? await snssdkSearch(
+                       kw, genre: 1,
+                       startOffset: page * 100) { add(list) }
+            }
+            // bookmall 漫画发现里与标签相关的也并进来
+            if page == 0,
+               let list = try? await bookmallWorks(
+                   tabType: 9, kind: .manga, genre: nil) {
+                add(list.filter {
+                    $0.title.contains(query)
+                        || $0.intro.contains(query)
+                        || $0.category.contains(query)
+                })
+            }
+        case .drama:
+            // 核心 category.list 筛选：选项 label 与标签同名时
+            // 走真筛选接口分页拉（比搜标签词全得多）
+            if let filter = try? await dramaFilterOptions(type: "") {
+                for g in filter.groups {
+                    if let opt = g.items.first(where: {
+                        $0.label == query
+                    }), let list = try? await dramaFilterList(
+                        type: "", selected: [g.name: opt.id],
+                        startOffset: page * 80) {
+                        add(list)
+                    }
+                }
+            }
+            for kw in keywords {
+                if out.count >= 120 { break }
+                if let list = try? await searchDrama(
+                    kw, startPage: page * 4 + 1) { add(list) }
+            }
+            if page == 0, out.count < 40,
+               let list = try? await dramaRank() {
+                add(list.filter {
+                    $0.title.contains(query)
+                        || $0.intro.contains(query)
+                        || $0.category.contains(query)
+                })
+            }
+        }
+        if out.isEmpty { throw Err.emptyResult }
+        return Array(out.prefix(150))
     }
 
     private static func filterAuthor(_ list: [Work], _ keyword: String, _ authorMode: Bool) -> [Work] {
@@ -545,13 +688,14 @@ enum API {
     /// 短剧搜索：核心 search {q,page}；失败回退签名 search/tab
     /// tab_type=11 递归收集，再不行才报错（不拿小说冒充）。
     /// 核心成功但 0 结果返回空数组，界面显示「没有搜到」。
-    static func searchDrama(_ keyword: String) async throws -> [Work] {
+    static func searchDrama(_ keyword: String,
+                            startPage: Int = 1) async throws -> [Work] {
         var out: [Work] = []
         var seen = Set<String>()
         var coreOK = false
         // 核心 search 多页合并（只拉 page 1 时搜「萌」只有 5 条，
         // 官方很多）；某页无新增即停，防接口忽略 page 空转
-        for page in 1...8 {
+        for page in startPage...(startPage + 7) {
             guard let value = try? await FanqieCore.shared.call(
                 "search", ["q": keyword, "page": page]),
                   let root = value as? [String: Any],
@@ -569,7 +713,7 @@ enum API {
         }
         // 签名 search/tab tab_type=11 分页补量合并（按 id+标题去重）
         var titles = Set(out.map(\.title))
-        for offset in [0, 20, 40, 60] {
+        for offset in [0, 20, 40, 60].map({ $0 + (startPage - 1) * 20 }) {
             guard let data = try? await FanqieCore.shared.fanqieRequest(
                 path: "/reading/bookapi/search/tab/v1/",
                 query: ["version_code": "73532",
@@ -585,7 +729,7 @@ enum API {
                 seen.insert($0.id).inserted
                     && titles.insert($0.title).inserted
             }
-            if fresh.isEmpty, offset > 0 { break }
+            if fresh.isEmpty, offset > (startPage - 1) * 20 { break }
             out.append(contentsOf: fresh)
             if out.count >= 150 { break }
         }
@@ -694,10 +838,11 @@ enum API {
     /// 短剧筛选列表：核心 category.list {type,board,selected}，
     /// selected 为组名→选项 id；无筛选时即推荐榜数据。
     static func dramaFilterList(type: String,
-                                selected: [String: String]) async throws -> [Work] {
+                                selected: [String: String],
+                                startOffset: Int = 0) async throws -> [Work] {
         var out: [Work] = []
         var seen = Set<String>()
-        for off in [0, 20, 40, 60] {
+        for off in [0, 20, 40, 60].map({ $0 + startOffset }) {
             let value: Any
             do {
                 value = try await FanqieCore.shared.call(
@@ -832,11 +977,13 @@ enum API {
         let d = try await json("\(web)/api/reader/directory/detail?bookId=\(id)")
         guard let data = d["data"] as? [String: Any] else { throw Err.parse }
         var out: [Chapter] = []
+        var seen = Set<String>()
         let volumes = data["chapterListWithVolume"] as? [[[String: Any]]] ?? []
         for vol in volumes {
             for c in vol {
                 let cid = str(c, ["itemId", "item_id"])
-                guard !cid.isEmpty else { continue }
+                // 目录重复 itemId 会让 ForEach/List 重复 id 行错乱，去重
+                guard !cid.isEmpty, seen.insert(cid).inserted else { continue }
                 out.append(Chapter(id: cid,
                                    title: PUA.decode(str(c, ["title"])),
                                    locked: (c["isChapterLock"] as? Bool) ?? false,
@@ -844,7 +991,9 @@ enum API {
             }
         }
         if out.isEmpty, let ids = data["allItemIds"] as? [String] {
-            out = ids.enumerated().map { Chapter(id: $0.element, title: "第\($0.offset + 1)章", index: $0.offset) }
+            var seenIds = Set<String>()
+            out = ids.filter { !$0.isEmpty && seenIds.insert($0).inserted }
+                .enumerated().map { Chapter(id: $0.element, title: "第\($0.offset + 1)章", index: $0.offset) }
         }
         if out.isEmpty { throw Err.emptyResult }
         return out

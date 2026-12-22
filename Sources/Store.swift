@@ -151,5 +151,7 @@ struct BackgroundLayer: View {
             }
         }
         .clipped()
+        // 背景层只展示不吃点击：展开到安全区外时不能盖住胶囊导航条
+        .allowsHitTesting(false)
     }
 }
