@@ -271,6 +271,9 @@ struct ShelfView: View {
         let start: Chapter
         let position: Double
         let seconds: Double
+        // 目录来自缓存时的年龄（秒）；nil=刚拉的新目录。
+        // 阅读器据此后台刷新并回写新章/新集
+        var cacheAge: TimeInterval? = nil
         var id: String { work.kind.rawValue + ":" + work.id }
     }
 
@@ -360,7 +363,8 @@ struct ShelfView: View {
         .fullScreenCover(item: $direct) { d in
             ReaderView(work: d.work, chapters: d.chapters,
                        start: d.start, startPosition: d.position,
-                       startSeconds: d.seconds)
+                       startSeconds: d.seconds,
+                       chaptersCacheAge: d.cacheAge)
         }
         .alert("打开失败", isPresented: Binding(
             get: { openError != nil },
@@ -386,10 +390,14 @@ struct ShelfView: View {
         guard !works.isEmpty else { return }
         let token = UUID()
         prefetchToken = token
-        prefetchTask = Task(priority: .utility) {
+        let task = Task(priority: .utility) {
             await API.prefetchChapters(works)
             if prefetchToken == token { prefetchTask = nil }
         }
+        prefetchTask = task
+        // 登记到 API：书架搜索（sheet 盖在书架上、书架不
+        // disappear）时也能取消预取给搜索让路
+        API.registerChapterPrefetch(task)
     }
 
     /// 点开直达：先查目录缓存，命中直接进内容（秒开，
@@ -397,21 +405,24 @@ struct ShelfView: View {
     /// 拉到写缓存。定位上次章/集（id 优先，目录变动 id
     /// 对不上时按序号钳制，位置/秒数只在 id 对上时恢复）。
     @MainActor private func openDirect(_ item: ShelfItem) async {
-        guard openingId == nil else { return }
-        // 点开优先：停预取，不让它排在签名核心队列前面挡路
-        // （正拉的若是这本，合并机制让本次直接等它的结果）
-        prefetchTask?.cancel()
-        prefetchTask = nil
-        if let hit = API.cachedChapters(kind: item.work.kind,
-                                        id: item.work.id) {
-            presentDirect(item, chapters: hit.chapters)
-            API.refreshChaptersInBackground(kind: item.work.kind,
-                                            id: item.work.id,
-                                            age: hit.age)
-            return
-        }
+        // 占锁在查缓存之前：缓存命中秒开原先不占锁，快速
+        // 连点两本会串书（后点的覆盖先点的 direct）。
+        // direct 非 nil（阅读器已呈现/呈现中）同样挡住
+        guard openingId == nil, direct == nil else { return }
         openingId = item.id
         defer { openingId = nil }
+        // 点开优先：停预取，不让它排在签名核心队列前面挡路
+        // （正拉的若是这本，合并机制让本次直接等它的结果；
+        // 拉的是别的书，取消传到在途任务直接跳过）
+        prefetchTask?.cancel()
+        prefetchTask = nil
+        API.cancelChapterPrefetch()
+        if let hit = API.cachedChapters(kind: item.work.kind,
+                                        id: item.work.id) {
+            presentDirect(item, chapters: hit.chapters,
+                          cacheAge: hit.age)
+            return
+        }
         do {
             let chapters = try await API.fetchChapters(
                 kind: item.work.kind, id: item.work.id)
@@ -421,7 +432,9 @@ struct ShelfView: View {
         }
     }
 
-    private func presentDirect(_ item: ShelfItem, chapters: [Chapter]) {
+    private func presentDirect(_ item: ShelfItem,
+                               chapters: [Chapter],
+                               cacheAge: TimeInterval? = nil) {
         guard let first = chapters.first else {
             openError = "目录为空，长按可进详情页重试"
             return
@@ -434,7 +447,8 @@ struct ShelfView: View {
         direct = DirectOpen(
             work: item.work, chapters: chapters, start: start,
             position: matched != nil ? item.position : 0,
-            seconds: matched != nil ? item.playSeconds : 0)
+            seconds: matched != nil ? item.playSeconds : 0,
+            cacheAge: cacheAge)
     }
 
     @ViewBuilder
@@ -615,6 +629,8 @@ struct SearchView: View {
     @MainActor private func search() async {
         let kw = keyword.trimmingCharacters(in: .whitespaces)
         guard !kw.isEmpty else { return }
+        // 搜索优先：取消书架目录预取，不排在它后面等签名核心
+        API.cancelChapterPrefetch()
         searchSeq += 1
         let seq = searchSeq
         loading = true; error = nil; searched = true
@@ -1006,6 +1022,10 @@ struct DetailView: View {
             }
         } catch {
             self.error = error.localizedDescription
+        }
+        // 详情拉到的目录喂缓存，书架点开同书秒开
+        if !chapters.isEmpty {
+            API.storeChapters(kind: work.kind, id: work.id, chapters)
         }
         loading = false
     }

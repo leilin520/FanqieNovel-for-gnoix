@@ -500,6 +500,8 @@ struct CategoryStoreView: View {
 
     @MainActor private func load(force: Bool = false,
                                  keepWorks: Bool = false) async {
+        // 书城前台加载优先：取消书架目录预取让路
+        API.cancelChapterPrefetch()
         loadSeq += 1
         let seq = loadSeq
         error = nil
@@ -536,6 +538,7 @@ struct CategoryStoreView: View {
                                    keepWorks: Bool = false) async {
         let kw = keyword.trimmingCharacters(in: .whitespaces)
         guard !kw.isEmpty else { return }
+        API.cancelChapterPrefetch()
         searchFocused = false
         loadSeq += 1
         let seq = loadSeq

@@ -27,7 +27,7 @@ public final class FanqieModule: GnoixModule {
         title: "番茄小说",
         iconSystemName: "book.fill",
         order: 140,
-        version: "1.6.2"
+        version: "1.6.3"
     )
     public static var capabilities: Set<GnoixCapability> = [.largeCache]
 

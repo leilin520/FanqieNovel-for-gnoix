@@ -47,12 +47,17 @@ private func clamped<T>(_ v: T, _ lo: T, _ hi: T) -> T where T: Comparable {
 /// 背景图只做 .background backdrop（ignoresSafeArea），不参与布局。
 struct ReaderView: View {
     let work: Work
-    let chapters: [Chapter]
+    // 目录可被后台刷新回写（缓存秒开后追更的新章/新集
+    // 当次可见），故是 State 不是 let
+    @State var chapters: [Chapter]
     /// 起始章的恢复位置：小说/漫画章内 0...1、短剧秒数。
     /// 只对起始章生效一次（书架直达/详情继续阅读传入；
     /// 目录选章传 0 从头看），切章后不再套用旧位置。
     let startPosition: Double
     let startSeconds: Double
+    /// 目录来自缓存时的年龄（秒）；非 nil 且够旧时后台
+    /// 刷新目录并回写（见 refreshChaptersIfStale）
+    let chaptersCacheAge: TimeInterval?
     @State var current: Chapter
     @ObservedObject var store = Store.shared
     @Environment(\.dismiss) private var dismiss
@@ -67,11 +72,13 @@ struct ReaderView: View {
     @State private var resumeArmed = true
 
     init(work: Work, chapters: [Chapter], start: Chapter,
-         startPosition: Double = 0, startSeconds: Double = 0) {
+         startPosition: Double = 0, startSeconds: Double = 0,
+         chaptersCacheAge: TimeInterval? = nil) {
         self.work = work
-        self.chapters = chapters
+        _chapters = State(initialValue: chapters)
         self.startPosition = startPosition
         self.startSeconds = startSeconds
+        self.chaptersCacheAge = chaptersCacheAge
         _current = State(initialValue: start)
         _resumeChapterId = State(initialValue: start.id)
     }
@@ -172,6 +179,7 @@ struct ReaderView: View {
             store.updateProgress(work: work, chapter: current, total: chapters.count)
             if work.kind == .drama { scheduleChromeHide() }
         }
+        .task { await refreshChaptersIfStale() }
         .onDisappear { hideTask?.cancel() }
         .onChange(of: current) { ch in
             // 切章后起始章的恢复位置作废（切回从头/落末页）
@@ -259,6 +267,25 @@ struct ReaderView: View {
         }
         .padding(.horizontal, 20).padding(.vertical, 10)
         .background(.ultraThinMaterial)
+    }
+
+    /// 缓存目录后台刷新回写：拉到新目录且当前章还在
+    /// （或条数变多）才替换，当前章按 id 对齐新 index，
+    /// 不打断正在看的章/集；新目录对不上当前章又没变多
+    /// 时不换，避免目录闪变/串章
+    @MainActor private func refreshChaptersIfStale() async {
+        guard let age = chaptersCacheAge, age >= 300 else { return }
+        guard let fresh = await API.refreshChaptersInBackground(
+            kind: work.kind, id: work.id, age: age),
+              !fresh.isEmpty, fresh != chapters else { return }
+        if let cur = fresh.first(where: { $0.id == current.id }) {
+            chapters = fresh
+            if cur.index != current.index { current = cur }
+            store.updateProgress(work: work, chapter: current,
+                                 total: chapters.count)
+        } else if fresh.count > chapters.count {
+            chapters = fresh
+        }
     }
 
     private func step(_ d: Int) {

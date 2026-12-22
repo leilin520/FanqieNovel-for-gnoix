@@ -56,7 +56,7 @@ enum API {
     }
 
     /// 封面/图片 URL 基础归一化：协议相对、http、首尾空白、空格
-    private static func basicCoverURL(_ raw: String) -> String {
+    static func basicCoverURL(_ raw: String) -> String {
         var u = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if u.hasPrefix("//") { u = "https:" + u }
         else if u.hasPrefix("http://") { u = "https://" + u.dropFirst(7) }
@@ -268,8 +268,17 @@ enum API {
         private var mem: [String: Entry] = [:]
         private var loaded = false
         private var saveGen = 0
-        private var inFlight: [String: (token: UUID,
-                                        task: Task<[Chapter], Error>)] = [:]
+        /// 在途目录拉取：protected=false 表示只有预取在等，
+        /// 预取被取消时可连带取消它（签名调用排队中会被
+        /// Core 的取消标记跳过）；一旦有用户点开加入等待，
+        /// protected 置 true，预取取消不得带走它
+        private final class Flight: @unchecked Sendable {
+            let token = UUID()
+            var task: Task<[Chapter], Error>!
+            var protected: Bool
+            init(protected: Bool) { self.protected = protected }
+        }
+        private var inFlight: [String: Flight] = [:]
         private let saveQueue = DispatchQueue(
             label: "fanqie.chapters-cache", qos: .utility)
         private init() {}
@@ -330,26 +339,49 @@ enum API {
         }
         /// 同一本书并发拉目录合并成一次：预取与点开撞上时
         /// 点开直接等预取那次的结果，不再往签名串行核心
-        /// 队列里塞一份重复调用。合并的任务不随某个等待者
-        /// 取消（点开等的那次不能被预取取消带走）。
-        func coalesced(_ key: String,
+        /// 队列里塞一份重复调用。skippable=true（预取）被
+        /// 取消时，若没有用户点开在等同一本，连带取消在途
+        /// 任务——否则取消传不到签名串行队列，点开别的书/
+        /// 搜索还要排在预取后面等一次；用户点开
+        /// （skippable=false）加入即把在途任务置 protected，
+        /// 预取取消带不走它。
+        func coalesced(_ key: String, skippable: Bool = false,
                        _ op: @escaping @Sendable () async throws
                            -> [Chapter]) async throws -> [Chapter] {
             lock.lock()
+            let flight: Flight
             if let existing = inFlight[key] {
+                if !skippable { existing.protected = true }
+                flight = existing
                 lock.unlock()
-                return try await existing.task.value
+            } else {
+                flight = Flight(protected: !skippable)
+                flight.task = Task { try await op() }
+                inFlight[key] = flight
+                lock.unlock()
             }
-            let token = UUID()
-            let task = Task { try await op() }
-            inFlight[key] = (token, task)
-            lock.unlock()
             defer {
                 lock.lock()
-                if inFlight[key]?.token == token { inFlight[key] = nil }
+                if inFlight[key]?.token == flight.token {
+                    inFlight[key] = nil
+                }
                 lock.unlock()
             }
-            return try await task.value
+            return try await withTaskCancellationHandler {
+                try await flight.task.value
+            } onCancel: { [weak self] in
+                guard skippable else { return }
+                self?.cancelFlightIfSkippable(key, token: flight.token)
+            }
+        }
+        private func cancelFlightIfSkippable(_ key: String,
+                                             token: UUID) {
+            lock.lock()
+            let flight = inFlight[key]
+            let shouldCancel = flight?.token == token
+                && flight?.protected == false
+            lock.unlock()
+            if shouldCancel { flight?.task.cancel() }
         }
     }
 
@@ -366,10 +398,12 @@ enum API {
     /// 拉目录并写缓存：小说走 web 目录接口，漫画走签名
     /// 目录，短剧走核心 detail 分集（与详情页同一套接口）。
     /// 并发同书合并（见 ChaptersCache.coalesced）。
-    static func fetchChapters(kind: WorkKind, id: String)
+    static func fetchChapters(kind: WorkKind, id: String,
+                              skippable: Bool = false)
         async throws -> [Chapter] {
         let key = chaptersKey(kind: kind, id: id)
-        return try await ChaptersCache.shared.coalesced(key) {
+        return try await ChaptersCache.shared.coalesced(
+            key, skippable: skippable) {
             let chapters: [Chapter]
             switch kind {
             case .novel:
@@ -384,17 +418,48 @@ enum API {
         }
     }
 
-    /// 缓存命中秒开后的后台刷新：更新缓存供下次用，失败
-    /// 静默（已进阅读器，不打扰）。缓存还很新（<5 分钟）
-    /// 不刷；延迟 3 秒再拉，让阅读器首章/首集的请求先
-    /// 进签名核心队列，不跟它抢。
+    /// 详情页拉到的目录喂缓存：之后书架点开同书直接秒开，
+    /// 不用等预取/再拉一次
+    static func storeChapters(kind: WorkKind, id: String,
+                              _ chapters: [Chapter]) {
+        ChaptersCache.shared.set(
+            chaptersKey(kind: kind, id: id), chapters)
+    }
+
+    /// 缓存命中秒开后的后台刷新：拉到新目录返回给阅读器
+    /// 回写（追更的新章/新集当次就能看到，不用退出重进），
+    /// 同时更新缓存供下次用；失败返回 nil 静默。缓存还很
+    /// 新（<5 分钟）不刷；延迟 3 秒再拉，让阅读器首章/
+    /// 首集的请求先进签名核心队列，不跟它抢。
     static func refreshChaptersInBackground(kind: WorkKind, id: String,
-                                            age: TimeInterval) {
-        guard age >= 300 else { return }
-        Task.detached(priority: .background) {
-            try? await Task.sleep(nanoseconds: 3_000_000_000)
-            _ = try? await fetchChapters(kind: kind, id: id)
+                                            age: TimeInterval)
+        async -> [Chapter]? {
+        guard age >= 300 else { return nil }
+        try? await Task.sleep(nanoseconds: 3_000_000_000)
+        if Task.isCancelled { return nil }
+        return try? await fetchChapters(kind: kind, id: id)
+    }
+
+    // MARK: 预取任务登记（搜索/点开时可取消让路）
+    private final class PrefetchBox: @unchecked Sendable {
+        static let shared = PrefetchBox()
+        private let lock = NSLock()
+        private var task: Task<Void, Never>?
+        func register(_ t: Task<Void, Never>) {
+            lock.lock(); task = t; lock.unlock()
         }
+        func cancel() {
+            lock.lock(); let t = task; task = nil; lock.unlock()
+            t?.cancel()
+        }
+    }
+    static func registerChapterPrefetch(_ t: Task<Void, Never>) {
+        PrefetchBox.shared.register(t)
+    }
+    /// 取消书架目录预取给前台请求让路：取消经 coalesced
+    /// 传到在途签名调用，排队中的直接跳过不占核心
+    static func cancelChapterPrefetch() {
+        PrefetchBox.shared.cancel()
     }
 
     /// 书架目录预取（调用方给前 8 本）：只预取无缓存的，
@@ -417,14 +482,16 @@ enum API {
         await withTaskGroup(of: Void.self) { group in
             for w in novels {
                 group.addTask(priority: .utility) {
-                    _ = try? await fetchChapters(kind: w.kind, id: w.id)
+                    _ = try? await fetchChapters(
+                        kind: w.kind, id: w.id, skippable: true)
                 }
             }
             if !signed.isEmpty {
                 group.addTask(priority: .background) {
                     for w in signed {
                         if Task.isCancelled { break }
-                        _ = try? await fetchChapters(kind: w.kind, id: w.id)
+                        _ = try? await fetchChapters(
+                            kind: w.kind, id: w.id, skippable: true)
                         try? await Task.sleep(nanoseconds: 400_000_000)
                     }
                 }
@@ -2676,7 +2743,12 @@ enum API {
                         let infoKey = keyOf(info)
                         let k = infoKey.isEmpty ? key : infoKey
                         var urls: [String] = []
-                        let u = normalizeCover(str(
+                        // 页图不是封面：绝不能走 normalizeCover
+                        // （会把 /novel-pic/ 页图改写成 large
+                        // 封面路径，降清晰度且加密字节对不上
+                        // 整页解密失败）；只做基础归一化，
+                        // 原始 picUrl 原样排第一候选
+                        let u = basicCoverURL(str(
                             info, ["picUrl", "pic_url", "url",
                                    "image_url", "img_url"]))
                         if !u.isEmpty { urls.append(u) }
@@ -2707,7 +2779,9 @@ enum API {
         if let re = try? NSRegularExpression(pattern: pattern) {
             let ns = text as NSString
             for m in re.matches(in: text, range: NSRange(location: 0, length: ns.length)) {
-                let u = normalizeCover(ns.substring(with: m.range)
+                // 同 parsePicInfos：页图只做基础归一化，
+                // 不走封面 large 改写
+                let u = basicCoverURL(ns.substring(with: m.range)
                     .replacingOccurrences(of: "\\/", with: "/"))
                 if !out.contains(u) { out.append(u) }
             }
