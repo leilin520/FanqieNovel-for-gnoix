@@ -55,12 +55,80 @@ enum API {
         return s.addingPercentEncoding(withAllowedCharacters: allowed) ?? s
     }
 
-    /// 封面/图片 URL 归一化：协议相对、http、首尾空白、空格
-    static func normalizeCover(_ raw: String) -> String {
+    /// 封面/图片 URL 基础归一化：协议相对、http、首尾空白、空格
+    private static func basicCoverURL(_ raw: String) -> String {
         var u = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if u.hasPrefix("//") { u = "https:" + u }
         else if u.hasPrefix("http://") { u = "https://" + u.dropFirst(7) }
         return u.replacingOccurrences(of: " ", with: "%20")
+    }
+
+    /// 从 novel-pic URL 提取图片 id：/novel-pic/<id>~tplv-…?签名
+    /// 只取 id 本体（去 ~tplv 后缀、query、图片扩展名）。
+    /// id 含非常规字符时返回 nil，不乱改原 URL。
+    static func novelPicId(_ url: String) -> String? {
+        guard let r = url.range(of: "/novel-pic/") else { return nil }
+        var id = String(url[r.upperBound...])
+        for sep: Character in ["~", "?", "#", "/", "&"] {
+            if let i = id.firstIndex(of: sep) {
+                id = String(id[..<i])
+            }
+        }
+        for ext in [".jpg", ".jpeg", ".png", ".webp"] {
+            if id.lowercased().hasSuffix(ext) {
+                id = String(id.dropLast(ext.count))
+                break
+            }
+        }
+        guard !id.isEmpty,
+              id.allSatisfy({ $0.isLetter || $0.isNumber
+                              || $0 == "_" || $0 == "-" })
+        else { return nil }
+        return id
+    }
+
+    /// 封面 URL 归一化。接口给的封面是签名 URL
+    /// （p3-reading-sign.fqnovelpic.com/novel-pic/<id>~tplv-resize:225
+    /// 带签名参数），签名过期即 403——缓存列表（works-cache
+    /// 1h~24h）里存的全是过期封面，表现为前几本新拉的有封面、
+    /// 后面整排占位。实测无签名路径可用：
+    /// https://p6-novel.byteimg.com/large/novel-pic/<id> 返回
+    /// 200 JPEG。故凡含 /novel-pic/ 的 URL 一律提取 id 重写为
+    /// 无签名 large 路径；work() 入库与 CoverView 显示都走这里，
+    /// 旧缓存/书架里存的过期签名 URL 显示时自动修复。
+    /// 例外：/origin/novel-pic/ 是漫画原图无签名路径（本身可用），
+    /// 重写成 large 会降分辨率，保持原样。
+    static func normalizeCover(_ raw: String) -> String {
+        let u = basicCoverURL(raw)
+        if !u.contains("/origin/novel-pic/"),
+           let id = novelPicId(u) {
+            return "https://p3-novel.byteimg.com/large/novel-pic/\(id)"
+        }
+        return u
+    }
+
+    /// 封面加载候选链（CoverView 逐个重试）：
+    /// 归一化无签名 URL → 原 URL（签名未过期时可用）→
+    /// 原 URL 去 query/tplv → p6 无签名镜像兜底。
+    static func coverCandidates(_ raw: String) -> [String] {
+        let original = basicCoverURL(raw)
+        guard !original.isEmpty else { return [] }
+        var stripped = original
+        if let i = stripped.firstIndex(where: { $0 == "?" || $0 == "#" }) {
+            stripped = String(stripped[..<i])
+        }
+        if let i = stripped.firstIndex(of: "~") {
+            stripped = String(stripped[..<i])
+        }
+        var out: [String] = []
+        for cand in [normalizeCover(raw), original, stripped] {
+            if !cand.isEmpty, !out.contains(cand) { out.append(cand) }
+        }
+        if let id = novelPicId(original) {
+            let mirror = "https://p6-novel.byteimg.com/large/novel-pic/\(id)"
+            if !out.contains(mirror) { out.append(mirror) }
+        }
+        return out
     }
 
     static func json(_ url: String) async throws -> [String: Any] {
@@ -158,13 +226,219 @@ enum API {
         }
     }
 
+    /// 去重补齐：同一 id 的两条记录互补空字段——已有条目
+    /// 封面/author/intro 为空时用新条目的补上（反之已有
+    /// 非空则保留，不被空值冲掉）。已有封面是过期签名形态
+    /// （fqnovelpic/~tplv，多来自旧缓存先入合并器）且新条目
+    /// 有封面时直接换新封面。返回是否有字段被补/换。
+    @discardableResult
+    static func fillMissing(_ base: inout Work, from other: Work) -> Bool {
+        var changed = false
+        let otherCover = other.cover.isEmpty
+            ? "" : normalizeCover(other.cover)
+        if base.cover.isEmpty, !otherCover.isEmpty {
+            base.cover = otherCover; changed = true
+        } else if !otherCover.isEmpty,
+                  base.cover.contains("fqnovelpic")
+                    || base.cover.contains("~tplv") {
+            base.cover = otherCover; changed = true
+        }
+        if base.author.isEmpty, !other.author.isEmpty {
+            base.author = other.author; changed = true
+        }
+        if base.intro.isEmpty, !other.intro.isEmpty {
+            base.intro = other.intro; changed = true
+        }
+        return changed
+    }
+
+    // MARK: 目录缓存（书架秒开）
+    /// 书架点开直达的目录缓存：内存 + 磁盘 JSON（插件目录
+    /// chapters-cache.json），key=kind:id，TTL 24h。命中直接
+    /// 进阅读器、后台刷新（见 refreshChaptersInBackground）；
+    /// 无缓存才等接口。条目上限 50，超限删最旧（长篇目录
+    /// 一本可达上千章，不设上限磁盘会一直涨）。
+    final class ChaptersCache: @unchecked Sendable {
+        static let shared = ChaptersCache()
+        private struct Entry: Codable {
+            var at: Double
+            var chapters: [Chapter]
+        }
+        private let lock = NSLock()
+        private var mem: [String: Entry] = [:]
+        private var loaded = false
+        private var saveGen = 0
+        private var inFlight: [String: (token: UUID,
+                                        task: Task<[Chapter], Error>)] = [:]
+        private let saveQueue = DispatchQueue(
+            label: "fanqie.chapters-cache", qos: .utility)
+        private init() {}
+        private var file: URL {
+            FanqieStorage.dir
+                .appendingPathComponent("chapters-cache.json")
+        }
+        private func loadDiskLocked() {
+            if loaded { return }
+            loaded = true
+            guard let d = try? Data(contentsOf: file),
+                  let dict = try? JSONDecoder().decode(
+                      [String: Entry].self, from: d) else { return }
+            for (k, v) in dict where mem[k] == nil { mem[k] = v }
+        }
+        /// 书架出现时后台预载：磁盘解码（可达数 MB）不压在
+        /// 用户点开那一刻的主线程上
+        func preload() {
+            lock.lock(); defer { lock.unlock() }
+            loadDiskLocked()
+        }
+        /// 返回 (目录, 缓存年龄秒)；超 24h 视为无缓存
+        func get(_ key: String)
+            -> (chapters: [Chapter], age: TimeInterval)? {
+            lock.lock(); defer { lock.unlock() }
+            loadDiskLocked()
+            guard let e = mem[key], !e.chapters.isEmpty else { return nil }
+            let age = Date().timeIntervalSince1970 - e.at
+            if age > 24 * 3600 { mem[key] = nil; return nil }
+            return (e.chapters, max(age, 0))
+        }
+        func set(_ key: String, _ chapters: [Chapter]) {
+            guard !chapters.isEmpty else { return }
+            lock.lock()
+            loadDiskLocked()
+            mem[key] = Entry(at: Date().timeIntervalSince1970,
+                             chapters: chapters)
+            if mem.count > 50 {
+                let sorted = mem.sorted { $0.value.at < $1.value.at }
+                for (k, _) in sorted.prefix(mem.count - 50) {
+                    mem[k] = nil
+                }
+            }
+            saveGen += 1
+            let gen = saveGen
+            let snapshot = mem
+            lock.unlock()
+            saveQueue.async { [weak self] in
+                guard let self else { return }
+                self.lock.lock()
+                let latest = self.saveGen == gen
+                self.lock.unlock()
+                guard latest,
+                      let d = try? JSONEncoder().encode(snapshot)
+                else { return }
+                try? d.write(to: self.file, options: .atomic)
+            }
+        }
+        /// 同一本书并发拉目录合并成一次：预取与点开撞上时
+        /// 点开直接等预取那次的结果，不再往签名串行核心
+        /// 队列里塞一份重复调用。合并的任务不随某个等待者
+        /// 取消（点开等的那次不能被预取取消带走）。
+        func coalesced(_ key: String,
+                       _ op: @escaping @Sendable () async throws
+                           -> [Chapter]) async throws -> [Chapter] {
+            lock.lock()
+            if let existing = inFlight[key] {
+                lock.unlock()
+                return try await existing.task.value
+            }
+            let token = UUID()
+            let task = Task { try await op() }
+            inFlight[key] = (token, task)
+            lock.unlock()
+            defer {
+                lock.lock()
+                if inFlight[key]?.token == token { inFlight[key] = nil }
+                lock.unlock()
+            }
+            return try await task.value
+        }
+    }
+
+    static func chaptersKey(kind: WorkKind, id: String) -> String {
+        kind.rawValue + ":" + id
+    }
+
+    /// 查目录缓存（24h 内），命中返回目录与年龄
+    static func cachedChapters(kind: WorkKind, id: String)
+        -> (chapters: [Chapter], age: TimeInterval)? {
+        ChaptersCache.shared.get(chaptersKey(kind: kind, id: id))
+    }
+
+    /// 拉目录并写缓存：小说走 web 目录接口，漫画走签名
+    /// 目录，短剧走核心 detail 分集（与详情页同一套接口）。
+    /// 并发同书合并（见 ChaptersCache.coalesced）。
+    static func fetchChapters(kind: WorkKind, id: String)
+        async throws -> [Chapter] {
+        let key = chaptersKey(kind: kind, id: id)
+        return try await ChaptersCache.shared.coalesced(key) {
+            let chapters: [Chapter]
+            switch kind {
+            case .novel:
+                chapters = try await novelChapters(id)
+            case .manga:
+                chapters = try await appDirectory(bookId: id, kind: .manga)
+            case .drama:
+                chapters = try await dramaDetail(seriesId: id).chapters
+            }
+            ChaptersCache.shared.set(key, chapters)
+            return chapters
+        }
+    }
+
+    /// 缓存命中秒开后的后台刷新：更新缓存供下次用，失败
+    /// 静默（已进阅读器，不打扰）。缓存还很新（<5 分钟）
+    /// 不刷；延迟 3 秒再拉，让阅读器首章/首集的请求先
+    /// 进签名核心队列，不跟它抢。
+    static func refreshChaptersInBackground(kind: WorkKind, id: String,
+                                            age: TimeInterval) {
+        guard age >= 300 else { return }
+        Task.detached(priority: .background) {
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            _ = try? await fetchChapters(kind: kind, id: id)
+        }
+    }
+
+    /// 书架目录预取（调用方给前 8 本）：只预取无缓存的，
+    /// 失败静默。小说 web 接口并行；漫画/短剧走签名串行
+    /// 核心，逐个低优先级拉、间隔 400ms，给搜索/点开的
+    /// 请求留插队窗口，不把核心队列堵满。开头先等 800ms：
+    /// 用户进书架马上点书/搜书时先让路（期间任务被取消
+    /// 就整批停下；已入队未执行的签名调用靠 Core 的取消
+    /// 标记跳过，合并中的那一次除外，见 coalesced）。
+    static func prefetchChapters(_ works: [Work]) async {
+        ChaptersCache.shared.preload()
+        try? await Task.sleep(nanoseconds: 800_000_000)
+        if Task.isCancelled { return }
+        let todo = works.filter {
+            cachedChapters(kind: $0.kind, id: $0.id) == nil
+        }
+        if todo.isEmpty { return }
+        let novels = todo.filter { $0.kind == .novel }
+        let signed = todo.filter { $0.kind != .novel }
+        await withTaskGroup(of: Void.self) { group in
+            for w in novels {
+                group.addTask(priority: .utility) {
+                    _ = try? await fetchChapters(kind: w.kind, id: w.id)
+                }
+            }
+            if !signed.isEmpty {
+                group.addTask(priority: .background) {
+                    for w in signed {
+                        if Task.isCancelled { break }
+                        _ = try? await fetchChapters(kind: w.kind, id: w.id)
+                        try? await Task.sleep(nanoseconds: 400_000_000)
+                    }
+                }
+            }
+        }
+    }
+
     /// 聚合合并器：多路并发结果去重累积，每有新增就把累计
     /// 快照推给 onProgress（先出第一批、后台补量渐进显示）。
     /// add 在锁内串行化并推送，快照顺序即推送顺序；
     /// rankKeyword 非空时快照按书名匹配度排序（搜索用）。
     final class WorksMerger: @unchecked Sendable {
         private let lock = NSLock()
-        private var seen = Set<String>()
+        private var indexById: [String: Int] = [:]
         private var out: [Work] = []
         private let cap: Int
         private let rankKeyword: String?
@@ -188,17 +462,34 @@ enum API {
                 rank($0.title, kw) < rank($1.title, kw)
             }
         }
-        /// 合并一批，返回真正新增的条目（去重后）
+        /// 合并一批，返回真正新增的条目（去重后）。
+        /// 重复 id 不直接丢弃：用新条目补齐已有条目的
+        /// 封面/author/intro 空缺（见 fillMissing），补齐
+        /// 也触发 onProgress 让界面把占位封面换成真封面；
+        /// 达到 cap 后新条目不再入列，但对已有条目的
+        /// 补齐照常进行。
         @discardableResult
         func add(_ list: [Work]) -> [Work] {
             lock.lock()
             var fresh: [Work] = []
-            for w in list where out.count < cap {
-                if seen.insert(w.id).inserted {
+            var filled = false
+            for w in list {
+                if let i = indexById[w.id] {
+                    if API.fillMissing(&out[i], from: w) {
+                        filled = true
+                    }
+                } else if out.count < cap {
+                    var w = w
+                    if !w.cover.isEmpty {
+                        w.cover = API.normalizeCover(w.cover)
+                    }
+                    indexById[w.id] = out.count
                     out.append(w); fresh.append(w)
                 }
             }
-            if !fresh.isEmpty { onProgress?(sortedLocked()) }
+            if !fresh.isEmpty || filled {
+                onProgress?(sortedLocked())
+            }
             lock.unlock()
             return fresh
         }
@@ -520,20 +811,82 @@ enum API {
         v as? [[String: Any]] ?? []
     }
 
+    /// 封面字段名全集（web/app/核心各路命名不一，逐个试）。
+    /// 值可能是字符串，也可能是 {url/uri/src: …} 字典或
+    /// 字符串数组，coverString 一并容忍。
+    private static let coverKeys = [
+        "thumbUri", "thumb_uri", "thumbUrl", "thumb_url",
+        "cover", "coverUrl", "cover_url", "coverUri", "cover_uri",
+        "book_cover", "bookCover", "cover_image", "coverImage",
+        "vertical_cover", "verticalCover",
+        "horizontal_cover", "horizontalCover",
+        "pic_url", "picUrl", "img_url", "imgUrl",
+        "poster", "poster_url", "image_url", "imageUrl",
+        "series_cover", "seriesCover",
+    ]
+
+    private static func coverString(_ d: [String: Any]) -> String {
+        for k in coverKeys {
+            switch d[k] {
+            case let s as String where !s.isEmpty:
+                return s
+            case let dict as [String: Any]:
+                let s = str(dict, ["url", "uri", "src", "thumb_uri",
+                                   "thumbUri"])
+                if !s.isEmpty { return s }
+            case let arr as [Any]:
+                for item in arr {
+                    if let s = item as? String, !s.isEmpty { return s }
+                    if let dict = item as? [String: Any] {
+                        let s = str(dict, ["url", "uri", "src"])
+                        if !s.isEmpty { return s }
+                    }
+                }
+            default:
+                continue
+            }
+        }
+        return ""
+    }
+
     static func work(_ d: [String: Any], kind: WorkKind) -> Work? {
+        // 部分接口把书信息嵌在 book_info/bookInfo/detail 里，
+        // 顶层只有 id 或干脆全在嵌套层；顶层取不到时查嵌套。
+        let nested: [[String: Any]] = ["book_info", "bookInfo", "detail"]
+            .compactMap { d[$0] as? [String: Any] }
+        // 按字段优先级逐个查（顶层→嵌套），避免顶层泛用
+        // id/name 抢在嵌套层真正的 book_id/bookName 前面
+        func field(_ keys: [String]) -> String {
+            for k in keys {
+                let top = str(d, [k])
+                if !top.isEmpty { return top }
+                for n in nested {
+                    let v = str(n, [k])
+                    if !v.isEmpty { return v }
+                }
+            }
+            return ""
+        }
         let id = kind == .drama
-            ? str(d, ["series_id", "seriesId", "bookId", "book_id", "id"])
-            : str(d, ["bookId", "book_id", "series_id", "seriesId", "id"])
-        let title = PUA.decode(str(d, ["bookName", "book_name", "title", "name",
-                                       "series_name", "series_title"]))
+            ? field(["series_id", "seriesId", "bookId", "book_id", "id"])
+            : field(["bookId", "book_id", "series_id", "seriesId", "id"])
+        let title = PUA.decode(field(["bookName", "book_name", "title",
+                                      "name", "series_name",
+                                      "series_title"]))
         guard !id.isEmpty, !title.isEmpty else { return nil }
         var w = Work(id: id, kind: kind, title: title)
-        w.author = PUA.decode(str(d, ["author", "authorName", "author_name"]))
-        w.cover = normalizeCover(str(d, ["thumbUri", "thumb_url", "cover",
-                                         "cover_url", "poster", "image_url",
-                                         "series_cover"]))
-        w.intro = PUA.decode(str(d, ["abstract", "intro", "description", "desc",
-                                     "series_intro"]))
+        w.author = PUA.decode(field(["author", "authorName",
+                                     "author_name"]))
+        var cover = coverString(d)
+        if cover.isEmpty {
+            for n in nested {
+                cover = coverString(n)
+                if !cover.isEmpty { break }
+            }
+        }
+        w.cover = normalizeCover(cover)
+        w.intro = PUA.decode(field(["abstract", "intro", "description",
+                                    "desc", "series_intro"]))
         w.category = PUA.decode(str(d, ["category", "category_name"]))
         if w.category.isEmpty {
             // 标签可能是数组（tags/category_list），拼成逗号串
@@ -588,8 +941,22 @@ enum API {
     }
 
     static func works(_ list: [[String: Any]], kind: WorkKind) -> [Work] {
-        var seen = Set<String>()
-        return list.compactMap { work($0, kind: kind) }.filter { seen.insert($0.id).inserted }
+        var indexById: [String: Int] = [:]
+        var out: [Work] = []
+        for d in list {
+            guard var w = work(d, kind: kind) else { continue }
+            if let i = indexById[w.id] {
+                // 重复条目补齐已有条目的封面/author/intro
+                fillMissing(&out[i], from: w)
+            } else {
+                if !w.cover.isEmpty {
+                    w.cover = normalizeCover(w.cover)
+                }
+                indexById[w.id] = out.count
+                out.append(w)
+            }
+        }
+        return out
     }
 
     /// SSR 页面 __INITIAL_STATE__ 结构化提取

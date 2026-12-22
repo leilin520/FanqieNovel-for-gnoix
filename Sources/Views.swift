@@ -1,15 +1,45 @@
 import SwiftUI
 import PhotosUI
+import UIKit
 
 // MARK: 封面
+/// 自定义封面加载（不用 AsyncImage：带不了请求头、失败不重试，
+/// 签名封面过期 403 后整排占位）。按 API.coverCandidates
+/// 候选链逐个重试（归一化无签名 URL → 原 URL → 去
+/// query/tplv → p6 镜像），请求带 UA+Referer；成功图进
+/// NSCache 内存缓存（键为归一化 URL，旧缓存/书架里的过期
+/// 签名 URL 与新无签名 URL 共享同一份）；全链失败保留占位图，
+/// 60 秒内不重复打失败的封面（列表滚动防请求风暴）。
 struct CoverView: View {
     let url: String
+    @State private var image: UIImage?
+
+    private static let cache: NSCache<NSString, UIImage> = {
+        let c = NSCache<NSString, UIImage>()
+        c.countLimit = 300
+        c.totalCostLimit = 64 * 1024 * 1024
+        return c
+    }()
+    /// 失败时刻（秒），60 秒负缓存
+    private static let failCache = NSCache<NSString, NSNumber>()
+
+    init(url: String) {
+        self.url = url
+        // 命中缓存直接出图，列表复用/回滚不闪占位
+        _image = State(initialValue: Self.cached(url))
+    }
+
+    private static func cached(_ url: String) -> UIImage? {
+        let key = API.normalizeCover(url)
+        guard !key.isEmpty else { return nil }
+        return cache.object(forKey: key as NSString)
+    }
+
     var body: some View {
-        AsyncImage(url: URL(string: API.normalizeCover(url))) { phase in
-            switch phase {
-            case .success(let img):
-                img.resizable().scaledToFill()
-            default:
+        Group {
+            if let image {
+                Image(uiImage: image).resizable().scaledToFill()
+            } else {
                 ZStack {
                     Color.secondary.opacity(0.15)
                     Image(systemName: "book.closed")
@@ -18,6 +48,49 @@ struct CoverView: View {
             }
         }
         .clipped()
+        .task(id: url) { await load() }
+    }
+
+    private func load() async {
+        let key = API.normalizeCover(url)
+        guard !key.isEmpty else { image = nil; return }
+        if let hit = Self.cache.object(forKey: key as NSString) {
+            image = hit
+            return
+        }
+        // url 已变（列表复用）先清旧图，不串封面
+        image = nil
+        if let failedAt = Self.failCache.object(forKey: key as NSString),
+           Date().timeIntervalSince1970 - failedAt.doubleValue < 60 {
+            return
+        }
+        for cand in API.coverCandidates(url) {
+            if Task.isCancelled { return }
+            guard let u = URL(string: cand) else { continue }
+            var req = URLRequest(url: u)
+            req.setValue(API.ua, forHTTPHeaderField: "User-Agent")
+            req.setValue(API.web + "/", forHTTPHeaderField: "Referer")
+            req.setValue("image/*", forHTTPHeaderField: "Accept")
+            req.timeoutInterval = 15
+            guard let (data, resp) = try? await URLSession.shared
+                    .data(for: req),
+                  !Task.isCancelled,
+                  (resp as? HTTPURLResponse).map({ $0.statusCode < 400 })
+                      ?? true,
+                  !data.isEmpty,
+                  let img = UIImage(data: data)
+            else { continue }
+            let cost = img.cgImage.map { $0.bytesPerRow * $0.height } ?? 1
+            Self.cache.setObject(img, forKey: key as NSString, cost: cost)
+            Self.failCache.removeObject(forKey: key as NSString)
+            image = img
+            return
+        }
+        if !Task.isCancelled {
+            Self.failCache.setObject(
+                NSNumber(value: Date().timeIntervalSince1970),
+                forKey: key as NSString)
+        }
     }
 }
 
@@ -182,6 +255,10 @@ struct ShelfView: View {
     @State private var direct: DirectOpen?
     @State private var openingId: String?
     @State private var openError: String?
+    // 目录预取任务（书架出现时后台拉前 8 本无缓存的）；
+    // token 防旧任务收尾时误清新任务
+    @State private var prefetchTask: Task<Void, Never>?
+    @State private var prefetchToken = UUID()
     // 长按菜单「查看详情」：直接追加到 Root 的导航 path
     // （iOS 16 无 item 版导航目标 API；走 path 才能
     // 让 Root 顶栏胶囊按 path.isEmpty 隐藏，与书城进详情一致）
@@ -292,43 +369,72 @@ struct ShelfView: View {
         } message: {
             Text(openError ?? "")
         }
+        // 出现时后台预取前 8 本目录（点开秒开）；离开书架
+        // 停预取，不跟书城/搜索抢签名核心
+        .onAppear { startPrefetch() }
+        .onDisappear {
+            prefetchTask?.cancel()
+            prefetchTask = nil
+        }
     }
 
-    /// 点开直达：拉目录（与详情页同一接口），定位上次
-    /// 章/集（id 优先，目录变动 id 对不上时按序号钳制，
-    /// 位置/秒数只在 id 对上时恢复），直接进内容。
+    private func startPrefetch() {
+        guard prefetchTask == nil else { return }
+        let works = store.sortedShelf
+            .filter { !$0.work.id.hasPrefix("local:") }
+            .prefix(8).map(\.work)
+        guard !works.isEmpty else { return }
+        let token = UUID()
+        prefetchToken = token
+        prefetchTask = Task(priority: .utility) {
+            await API.prefetchChapters(works)
+            if prefetchToken == token { prefetchTask = nil }
+        }
+    }
+
+    /// 点开直达：先查目录缓存，命中直接进内容（秒开，
+    /// 后台刷新缓存）；无缓存才等接口（与详情页同一套），
+    /// 拉到写缓存。定位上次章/集（id 优先，目录变动 id
+    /// 对不上时按序号钳制，位置/秒数只在 id 对上时恢复）。
     @MainActor private func openDirect(_ item: ShelfItem) async {
         guard openingId == nil else { return }
+        // 点开优先：停预取，不让它排在签名核心队列前面挡路
+        // （正拉的若是这本，合并机制让本次直接等它的结果）
+        prefetchTask?.cancel()
+        prefetchTask = nil
+        if let hit = API.cachedChapters(kind: item.work.kind,
+                                        id: item.work.id) {
+            presentDirect(item, chapters: hit.chapters)
+            API.refreshChaptersInBackground(kind: item.work.kind,
+                                            id: item.work.id,
+                                            age: hit.age)
+            return
+        }
         openingId = item.id
         defer { openingId = nil }
         do {
-            let chapters: [Chapter]
-            switch item.work.kind {
-            case .novel:
-                chapters = try await API.novelChapters(item.work.id)
-            case .manga:
-                chapters = try await API.appDirectory(
-                    bookId: item.work.id, kind: .manga)
-            case .drama:
-                chapters = try await API.dramaDetail(
-                    seriesId: item.work.id).chapters
-            }
-            guard let first = chapters.first else {
-                openError = "目录为空，长按可进详情页重试"
-                return
-            }
-            let matched = chapters.first { $0.id == item.chapterId }
-            let start = matched ?? (item.chapterId.isEmpty
-                ? first
-                : chapters[min(max(item.chapterIndex, 0),
-                               chapters.count - 1)])
-            direct = DirectOpen(
-                work: item.work, chapters: chapters, start: start,
-                position: matched != nil ? item.position : 0,
-                seconds: matched != nil ? item.playSeconds : 0)
+            let chapters = try await API.fetchChapters(
+                kind: item.work.kind, id: item.work.id)
+            presentDirect(item, chapters: chapters)
         } catch {
             openError = "\(error.localizedDescription)\n长按可进详情页重试"
         }
+    }
+
+    private func presentDirect(_ item: ShelfItem, chapters: [Chapter]) {
+        guard let first = chapters.first else {
+            openError = "目录为空，长按可进详情页重试"
+            return
+        }
+        let matched = chapters.first { $0.id == item.chapterId }
+        let start = matched ?? (item.chapterId.isEmpty
+            ? first
+            : chapters[min(max(item.chapterIndex, 0),
+                           chapters.count - 1)])
+        direct = DirectOpen(
+            work: item.work, chapters: chapters, start: start,
+            position: matched != nil ? item.position : 0,
+            seconds: matched != nil ? item.playSeconds : 0)
     }
 
     @ViewBuilder
@@ -377,7 +483,9 @@ struct ShelfView: View {
                     }
             }
             .buttonStyle(.plain)
-            .disabled(openingId != nil)
+            // 不加 .disabled：禁用会让全书架变暗；防重复点
+            // 靠 openDirect 的 openingId guard，被点那本
+            // 有小圈提示
             .contextMenu { shelfMenu(item) }
         }
     }
