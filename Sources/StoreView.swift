@@ -261,6 +261,11 @@ struct CategoryStoreView: View {
     @State private var loadedPage = 0
     @State private var hasMore = true
     @State private var loadingMore = false
+    // 渐进显示：第一批已出、后台还在补量
+    @State private var supplementing = false
+    // 当前聚合任务：连点标签/搜索取消上一轮，聚合在波次/
+    // 分页边界停下，不往签名串行队列继续塞请求
+    @State private var activeTask: Task<Void, Never>?
     @FocusState private var searchFocused: Bool
 
     private var groups: [TagGroup] { CategoryTags.groups(for: kind) }
@@ -334,7 +339,7 @@ struct CategoryStoreView: View {
                     TextField("搜索\(kind.title)", text: $keyword)
                         .submitLabel(.search)
                         .focused($searchFocused)
-                        .onSubmit { Task { await search() } }
+                        .onSubmit { run { await search() } }
                     if !keyword.isEmpty {
                         Button { keyword = "" } label: {
                             Image(systemName: "xmark.circle.fill")
@@ -345,7 +350,7 @@ struct CategoryStoreView: View {
                 }
                 .padding(.horizontal, 12).padding(.vertical, 10)
                 .background(Color.secondary.opacity(0.12), in: Capsule())
-                Button("搜索") { Task { await search() } }
+                Button("搜索") { run { await search() } }
                     .buttonStyle(.borderedProminent)
             }
             .padding(.horizontal, 16)
@@ -360,25 +365,34 @@ struct CategoryStoreView: View {
                             .padding(.vertical, 50)
                     } else if let error {
                         LoadStateView(message: error) {
-                            Task { await reload() }
+                            run { await reload() }
                         }
                     } else if works.isEmpty {
                         LoadStateView(message: searching
                                       ? "没有搜到，换个关键词试试"
                                       : "暂无内容，下拉刷新试试") {
-                            Task { await reload() }
+                            run { await reload() }
                         }
                     } else {
-                        Text(searching
-                             ? "搜索 · \(works.count) 条结果"
-                             : "\(group.name) · \(effectiveTag) · \(works.count)条")
-                            .font(.subheadline)
-                            .foregroundColor(.secondary)
-                            .padding(.horizontal, 16)
+                        HStack(spacing: 6) {
+                            Text(searching
+                                 ? "搜索 · \(works.count) 条结果"
+                                 : "\(group.name) · \(effectiveTag) · \(works.count)条")
+                                .font(.subheadline)
+                                .foregroundColor(.secondary)
+                            if supplementing {
+                                ProgressView()
+                                    .controlSize(.small)
+                                Text("补量中")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            }
+                        }
+                        .padding(.horizontal, 16)
                         WorkListView(works: works, grid: $grid)
-                        if !searching && hasMore {
+                        if !searching && hasMore && !supplementing {
                             Button {
-                                Task { await loadMore() }
+                                run { await loadMore() }
                             } label: {
                                 if loadingMore {
                                     ProgressView()
@@ -390,7 +404,7 @@ struct CategoryStoreView: View {
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 10)
                             .onAppear {
-                                Task { await loadMore() }
+                                run { await loadMore() }
                             }
                         }
                     }
@@ -398,7 +412,7 @@ struct CategoryStoreView: View {
                 .padding(.top, 4)
                 .padding(.bottom, 24)
             }
-            .refreshable { await reload() }
+            .refreshable { await reload(cancelActive: true) }
         }
         // 前背景删除：不铺不透明白底，透出后面图片背景
         .background {
@@ -406,14 +420,14 @@ struct CategoryStoreView: View {
                             veil: store.settings.veil)
                 .ignoresSafeArea()
         }
-        .task { if works.isEmpty { await load() } }
+        .task { if works.isEmpty { run { await load() } } }
         .onChange(of: keyword) { value in
             if value.isEmpty && searching {
                 searching = false
-                Task { await load() }
+                run { await load() }
             }
         }
-        .onChange(of: refreshToken) { _ in Task { await reload() } }
+        .onChange(of: refreshToken) { _ in run { await reload() } }
         .sheet(isPresented: $showTagSheet) {
             CategorySheet(title: "\(kind.title)分类",
                           groups: groups,
@@ -446,67 +460,98 @@ struct CategoryStoreView: View {
         selectedTag = tag
         searching = false
         keyword = ""
-        Task { await load() }
+        run { await load() }
     }
 
-    @MainActor private func reload() async {
-        if searching { await search() } else { await load() }
+    /// 启动一轮聚合并取消上一轮（下拉刷新不走这里，
+    /// 它要等聚合完成才收起刷新指示）
+    private func run(_ op: @escaping @MainActor () async -> Void) {
+        activeTask?.cancel()
+        activeTask = Task { await op() }
     }
 
-    @MainActor private func load() async {
+    /// 刷新（下拉/刷新按钮/重试）：绕过缓存重新聚合，
+    /// 已有列表保留显示、后台补量替换，不闪白
+    @MainActor private func reload(cancelActive: Bool = false) async {
+        if cancelActive { activeTask?.cancel() }
+        if searching {
+            await search(force: true, keepWorks: true)
+        } else {
+            await load(force: true, keepWorks: true)
+        }
+    }
+
+    @MainActor private func load(force: Bool = false,
+                                 keepWorks: Bool = false) async {
         loadSeq += 1
         let seq = loadSeq
-        loading = true; error = nil
-        do {
-            // 分类聚合补量（多关键词/多接口合并），不再单标签搜一轮
-            let list = try await API.tagWorks(kind: kind,
-                                              group: group.name,
-                                              tag: effectiveTag,
-                                              page: 0)
-            guard seq == loadSeq else { return }
-            works = list
-            loadedPage = 0
-            hasMore = list.count >= 20
-        } catch {
-            guard seq == loadSeq else { return }
-            self.error = error.localizedDescription
+        error = nil
+        supplementing = true
+        loadingMore = false
+        hasMore = false
+        loadedPage = 0
+        if !keepWorks {
             works = []
+            loading = true
         }
-        if seq == loadSeq { loading = false }
+        // 渐进流：缓存/第一批先显示，后台补量逐批追加
+        for await update in API.tagWorksStream(
+            kind: kind, group: group.name, tag: effectiveTag,
+            forceRefresh: force) {
+            guard seq == loadSeq else { break }
+            if let message = update.error {
+                if works.isEmpty { error = message }
+            } else if !update.works.isEmpty || update.finished {
+                works = update.works
+            }
+            if !works.isEmpty { loading = false }
+            if update.finished {
+                hasMore = error == nil && works.count >= 20
+            }
+        }
+        if seq == loadSeq {
+            loading = false
+            supplementing = false
+        }
     }
 
-    @MainActor private func search() async {
+    @MainActor private func search(force: Bool = false,
+                                   keepWorks: Bool = false) async {
         let kw = keyword.trimmingCharacters(in: .whitespaces)
         guard !kw.isEmpty else { return }
         searchFocused = false
         loadSeq += 1
         let seq = loadSeq
         searching = true
-        loading = true; error = nil
-        do {
-            let list: [Work]
-            switch kind {
-            case .novel:
-                list = try await API.searchNovel(kw, authorMode: false)
-            case .manga:
-                list = try await API.searchManga(kw)
-            case .drama:
-                list = try await API.searchDrama(kw)
-            }
-            guard seq == loadSeq else { return }
-            works = list
-        } catch {
-            guard seq == loadSeq else { return }
-            self.error = error.localizedDescription
+        error = nil
+        supplementing = true
+        loadingMore = false
+        hasMore = false
+        if !keepWorks {
             works = []
+            loading = true
         }
-        if seq == loadSeq { loading = false }
+        for await update in API.searchStream(
+            kind: kind, keyword: kw, forceRefresh: force) {
+            guard seq == loadSeq else { break }
+            if let message = update.error {
+                if works.isEmpty { error = message }
+            } else if !update.works.isEmpty || update.finished {
+                works = update.works
+            }
+            if !works.isEmpty { loading = false }
+        }
+        if seq == loadSeq {
+            loading = false
+            supplementing = false
+        }
     }
 
-    /// 下拉加载更多：聚合下一批（更深分页），去重追加；
-    /// 无新增即判定到底。
+    /// 下拉加载更多：聚合下一批（更深分页，结果同样走缓存），
+    /// 去重追加；无新增即判定到底。
     @MainActor private func loadMore() async {
-        guard !searching, hasMore, !loadingMore, !loading else {
+        guard !searching, hasMore, !loadingMore, !loading,
+              !supplementing else {
             return
         }
         loadingMore = true
@@ -529,6 +574,6 @@ struct CategoryStoreView: View {
         } else if seq == loadSeq {
             hasMore = false
         }
-        loadingMore = false
+        if seq == loadSeq { loadingMore = false }
     }
 }

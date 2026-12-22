@@ -106,6 +106,12 @@ final class Store: ObservableObject {
     func updateProgress(work: Work, chapter: Chapter, total: Int) {
         let pct = total > 0 ? Double(chapter.index + 1) / Double(total) : 0
         if let i = shelf.firstIndex(where: { $0.work.id == work.id && $0.work.kind == work.kind }) {
+            // 换章/换集才清章内位置与播放秒数；同章重进
+            // （书架直达恢复）必须保留，否则恢复前先被清零
+            if shelf[i].chapterId != chapter.id {
+                shelf[i].position = 0
+                shelf[i].playSeconds = 0
+            }
             shelf[i].chapterId = chapter.id
             shelf[i].chapterIndex = chapter.index
             shelf[i].chapterTitle = chapter.title
@@ -125,6 +131,40 @@ final class Store: ObservableObject {
 
     func progress(for work: Work) -> ShelfItem? {
         shelf.first { $0.work.id == work.id && $0.work.kind == work.kind }
+    }
+
+    /// 章内位置（小说/漫画 0...1）：只认当前章的写入，
+    /// 旧章视图迟到的回调不得覆盖新章位置。不动排序/
+    /// 历史（进阅读器时 updateProgress 已处理）。滚动中
+    /// 高频回调按 1% 节流落盘，退出时 force 补最后一笔。
+    func updatePosition(work: Work, chapterId: String,
+                        position: Double, force: Bool = false) {
+        guard position.isFinite,
+              let i = shelf.firstIndex(where: {
+                  $0.work.id == work.id && $0.work.kind == work.kind
+                      && $0.chapterId == chapterId
+              }) else { return }
+        let v = min(1, max(0, position))
+        guard force || abs(v - shelf[i].position) >= 0.01 else { return }
+        guard shelf[i].position != v else { return }
+        shelf[i].position = v
+        saveShelf()
+    }
+
+    /// 短剧播放秒数：同上只认当前集；播放中由播放器按
+    /// 约 5 秒节流调用，暂停/退出/seek 后 force 补记。
+    func updatePlaySeconds(work: Work, chapterId: String,
+                           seconds: Double, force: Bool = false) {
+        guard seconds.isFinite,
+              let i = shelf.firstIndex(where: {
+                  $0.work.id == work.id && $0.work.kind == work.kind
+                      && $0.chapterId == chapterId
+              }) else { return }
+        let v = max(0, seconds)
+        guard force || abs(v - shelf[i].playSeconds) >= 1 else { return }
+        guard shelf[i].playSeconds != v else { return }
+        shelf[i].playSeconds = v
+        saveShelf()
     }
 
     var sortedShelf: [ShelfItem] {

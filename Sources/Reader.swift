@@ -48,6 +48,11 @@ private func clamped<T>(_ v: T, _ lo: T, _ hi: T) -> T where T: Comparable {
 struct ReaderView: View {
     let work: Work
     let chapters: [Chapter]
+    /// 起始章的恢复位置：小说/漫画章内 0...1、短剧秒数。
+    /// 只对起始章生效一次（书架直达/详情继续阅读传入；
+    /// 目录选章传 0 从头看），切章后不再套用旧位置。
+    let startPosition: Double
+    let startSeconds: Double
     @State var current: Chapter
     @ObservedObject var store = Store.shared
     @Environment(\.dismiss) private var dismiss
@@ -57,11 +62,27 @@ struct ReaderView: View {
     @State private var showToc = false
     // 分页模式进上一章落到末页（进下一章/目录选章落第一页）
     @State private var startAtLastPage = false
+    // 恢复位置只认起始章且只用一次：切走再切回不重套
+    @State private var resumeChapterId: String
+    @State private var resumeArmed = true
 
-    init(work: Work, chapters: [Chapter], start: Chapter) {
+    init(work: Work, chapters: [Chapter], start: Chapter,
+         startPosition: Double = 0, startSeconds: Double = 0) {
         self.work = work
         self.chapters = chapters
+        self.startPosition = startPosition
+        self.startSeconds = startSeconds
         _current = State(initialValue: start)
+        _resumeChapterId = State(initialValue: start.id)
+    }
+
+    /// 当前章应恢复的位置（非起始章/已切过章一律 0；
+    /// id 判断同时挡住切章瞬间子视图先于 onChange 重绘）
+    private var resumePosition: Double {
+        resumeArmed && current.id == resumeChapterId ? startPosition : 0
+    }
+    private var resumeSeconds: Double {
+        resumeArmed && current.id == resumeChapterId ? startSeconds : 0
     }
 
     /// 状态栏实际是否显示（常显开关开，或 chrome 显示时）
@@ -82,15 +103,18 @@ struct ReaderView: View {
                                 statusBarVisible: statusBarVisible,
                                 chromeVisible: showChrome,
                                 startAtLastPage: startAtLastPage,
+                                initialFraction: resumePosition,
                                 onPrevChapter: { step(-1) },
                                 onNextChapter: { step(1) },
                                 onToggleChrome: {
                                     withAnimation { showChrome.toggle() }
                                 })
                 case .manga:
-                    MangaReader(work: work, chapter: current)
+                    MangaReader(work: work, chapter: current,
+                                initialFraction: resumePosition)
                 case .drama:
                     DramaPlayer(work: work, chapter: current,
+                                startSeconds: resumeSeconds,
                                 chromeVisible: showChrome,
                                 onPlaying: { scheduleChromeHide() },
                                 onBlocked: { showChromeNow() },
@@ -150,6 +174,8 @@ struct ReaderView: View {
         }
         .onDisappear { hideTask?.cancel() }
         .onChange(of: current) { ch in
+            // 切章后起始章的恢复位置作废（切回从头/落末页）
+            resumeArmed = false
             store.updateProgress(work: work, chapter: ch, total: chapters.count)
             if work.kind == .drama {
                 showChromeNow()
@@ -251,6 +277,8 @@ struct NovelReader: View {
     let statusBarVisible: Bool
     var chromeVisible: Bool = true
     var startAtLastPage: Bool = false
+    /// 书架直达恢复的章内位置 0...1（仅起始章非 0）
+    var initialFraction: Double = 0
     var onPrevChapter: () -> Void = {}
     var onNextChapter: () -> Void = {}
     var onToggleChrome: () -> Void = {}
@@ -263,6 +291,9 @@ struct NovelReader: View {
     @State private var appliedLastFor: String?
     // 模式切换时待恢复的章节进度（滚动↔分页保留位置）
     @State private var pendingFraction: Double?
+    // 滚动恢复未落地前的目标位置：恢复滚动生效前测量值
+    // 在章首附近，不得写回把已存位置冲掉；落地后清 nil
+    @State private var scrollRestoreTarget: Double?
     @State private var lastPageMode = 0
     @State private var text = ""
     @State private var title = ""
@@ -386,8 +417,25 @@ struct NovelReader: View {
             // 新模式就绪后按进度换算页码/滚动位置
             if (lastPageMode == 0) != (mode == 0) {
                 pendingFraction = chapterFraction
+                // 切回滚动同样要防恢复落地前的章首测量值
+                // 把位置写回 0 附近
+                if mode == 0, chapterFraction > 0.01 {
+                    scrollRestoreTarget = chapterFraction
+                }
             }
             lastPageMode = mode
+        }
+        // 章内位置落盘（书架直达恢复用）：滚动靠测量节流、
+        // 分页靠翻页同步，这里统一写，Store 再按 1% 节流
+        .onChange(of: chapterFraction) { f in
+            store.updatePosition(work: work, chapterId: chapter.id,
+                                 position: f)
+        }
+        .onDisappear {
+            // 退出补最后一笔（节流可能差 <1%）；恢复未落地
+            // 时 chapterFraction 仍是目标值，写回无害
+            store.updatePosition(work: work, chapterId: chapter.id,
+                                 position: chapterFraction, force: true)
         }
         .onAppear { lastPageMode = rs.pageModeIndex }
         .onAppear { UIDevice.current.isBatteryMonitoringEnabled = true }
@@ -486,6 +534,16 @@ struct NovelReader: View {
             .onPreferenceChange(ScrollMetricsKey.self) { m in
                 let range = m.height - viewportHeight
                 let f = range > 1 ? clamped(Double(-m.minY / range), 0, 1) : 0
+                // 恢复滚动未落地：章首附近的测量值先不采信，
+                // 免得把已存位置冲掉；滚到目标附近即解除，
+                // 内容短到不用滚（range<=1）也解除防卡死
+                if let target = scrollRestoreTarget {
+                    if range <= 1 || f >= target - 0.05 {
+                        scrollRestoreTarget = nil
+                    } else {
+                        return
+                    }
+                }
                 // 节流：变化够大才刷新，避免滚动时整页重绘
                 if abs(f - chapterFraction) > 0.005 {
                     chapterFraction = f
@@ -503,8 +561,16 @@ struct NovelReader: View {
                     DispatchQueue.main.async {
                         scrollProxy.scrollTo(idx, anchor: .top)
                     }
+                    // 段落下标换算的像素进度与目标可能差
+                    // 超过测量守卫阈值，超时兜底解除守卫，
+                    // 免得位置保存被长期挡住
+                    DispatchQueue.main.asyncAfter(
+                        deadline: .now() + 0.6) {
+                        scrollRestoreTarget = nil
+                    }
                 } else {
                     pendingFraction = nil
+                    scrollRestoreTarget = nil
                 }
             }
             }
@@ -1083,7 +1149,15 @@ struct NovelReader: View {
         loadSeq += 1
         let seq = loadSeq
         loading = true; error = nil
-        paras = []; displayTitle = ""; chapterFraction = 0
+        paras = []; displayTitle = ""
+        // 起始章恢复位置：直接种进 chapterFraction +
+        // pendingFraction，滚动/分页各自的恢复通道消费；
+        // 非起始章 initialFraction 为 0，即从章首开始。
+        // 先种值再加载，避免位置落盘钩子先写一笔 0。
+        let restore = clamped(initialFraction, 0, 1)
+        chapterFraction = restore
+        pendingFraction = restore > 0.01 ? restore : nil
+        scrollRestoreTarget = restore > 0.01 ? restore : nil
         pageIndex = 0; dragX = 0; appliedLastFor = nil
         do {
             let r = try await API.novelContent(itemId: chapterId,
@@ -1514,10 +1588,19 @@ struct ReaderSettingsView: View {
 struct MangaReader: View {
     let work: Work
     let chapter: Chapter
+    /// 书架直达恢复的话内位置 0...1（仅起始话非 0）
+    var initialFraction: Double = 0
+    @ObservedObject var store = Store.shared
     @State private var pages: [API.MangaPage] = []
     @State private var error: String?
     @State private var loading = true
     @State private var loadSeq = 0
+    // 话内滚动位置 0...1（落盘供书架直达恢复）
+    @State private var fraction: Double = 0
+    @State private var viewportHeight: CGFloat = 0
+    // 恢复滚动未落地前的目标位置：落地前话首附近的
+    // 测量值不得写回冲掉已存位置（同小说滚动恢复）
+    @State private var restoreTarget: Double?
 
     var body: some View {
         Group {
@@ -1528,10 +1611,76 @@ struct MangaReader: View {
                 LoadStateView(message: error) { Task { await load() } }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                ScrollView {
-                    LazyVStack(spacing: 0) {
-                        ForEach(pages, id: \.id) { page in
-                            MangaPageView(page: page)
+                ScrollViewReader { scrollProxy in
+                    ScrollView {
+                        LazyVStack(spacing: 0) {
+                            ForEach(Array(pages.enumerated()),
+                                    id: \.element.id) { idx, page in
+                                MangaPageView(page: page)
+                                    .id(idx)
+                            }
+                        }
+                        .background {
+                            GeometryReader { geo in
+                                Color.clear.preference(
+                                    key: ScrollMetricsKey.self,
+                                    value: ScrollMetrics(
+                                        minY: geo.frame(
+                                            in: .named("mangaScroll"))
+                                            .minY,
+                                        height: geo.size.height))
+                            }
+                        }
+                    }
+                    .coordinateSpace(name: "mangaScroll")
+                    .background {
+                        GeometryReader { geo in
+                            Color.clear.preference(
+                                key: ViewportHeightKey.self,
+                                value: geo.size.height)
+                        }
+                    }
+                    .onPreferenceChange(ViewportHeightKey.self) { h in
+                        viewportHeight = h
+                    }
+                    .onPreferenceChange(ScrollMetricsKey.self) { m in
+                        let range = m.height - viewportHeight
+                        let f = range > 1
+                            ? clamped(Double(-m.minY / range), 0, 1) : 0
+                        if let target = restoreTarget {
+                            if range <= 1 || f >= target - 0.05 {
+                                restoreTarget = nil
+                            } else {
+                                return
+                            }
+                        }
+                        if abs(f - fraction) > 0.005 {
+                            fraction = f
+                        }
+                    }
+                    .onAppear {
+                        // 恢复到上次话内位置：按页下标近似
+                        // 定位（图片陆续加载后高度会变，
+                        // 像素级精确恢复做不到，落点附近）
+                        if let target = restoreTarget,
+                           pages.count > 1 {
+                            let idx = clamped(
+                                Int((target
+                                     * Double(pages.count - 1))
+                                    .rounded()),
+                                0, pages.count - 1)
+                            DispatchQueue.main.async {
+                                scrollProxy.scrollTo(idx,
+                                                     anchor: .top)
+                            }
+                            // 页下标换算与像素进度可能差超
+                            // 守卫阈值，超时兜底解除守卫
+                            DispatchQueue.main.asyncAfter(
+                                deadline: .now() + 0.8) {
+                                restoreTarget = nil
+                            }
+                        } else {
+                            restoreTarget = nil
                         }
                     }
                 }
@@ -1540,12 +1689,25 @@ struct MangaReader: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .task(id: chapter.id) { await load() }
+        .onChange(of: fraction) { f in
+            store.updatePosition(work: work, chapterId: chapter.id,
+                                 position: f)
+        }
+        .onDisappear {
+            store.updatePosition(work: work, chapterId: chapter.id,
+                                 position: fraction, force: true)
+        }
     }
 
     @MainActor private func load() async {
         loadSeq += 1
         let seq = loadSeq
         loading = true; error = nil
+        // 起始话恢复位置先种值，避免落盘钩子先写 0；
+        // 非起始话 initialFraction 为 0，从话首开始
+        let restore = clamped(initialFraction, 0, 1)
+        fraction = restore
+        restoreTarget = restore > 0.01 ? restore : nil
         do {
             let list = try await API.mangaImages(itemId: chapter.id,
                                                  bookId: work.id)
@@ -1688,11 +1850,14 @@ private struct PlayerLayerView: UIViewRepresentable {
 struct DramaPlayer: View {
     let work: Work
     let chapter: Chapter
+    /// 书架直达恢复的上次播放秒数（仅起始集非 0）
+    var startSeconds: Double = 0
     var chromeVisible: Bool = true
     var onPlaying: () -> Void = {}
     var onBlocked: () -> Void = {}
     // 操作控件（拖进度/暂停/倍速）时重置上下栏自动隐藏计时
     var onInteract: () -> Void = {}
+    @ObservedObject var store = Store.shared
     @State private var player: AVPlayer?
     @State private var error: String?
     @State private var loading = true
@@ -1716,6 +1881,18 @@ struct DramaPlayer: View {
     // 切集/重试代次：旧 load 的结果/错误不得盖新集
     @State private var loadSeq = 0
     @State private var seekSeq = 0
+    // 上次落盘的播放秒数（播放中约 5 秒节流存一次）
+    @State private var lastSavedSeconds: Double = 0
+
+    /// 播放秒数落盘（书架直达恢复用）。播到片尾记 0，
+    /// 下次打开从头播，不停在结束画面。
+    private func saveSeconds(_ t: Double, force: Bool = false) {
+        let v = (duration > 0 && t >= duration - 1) ? 0 : t
+        guard force || abs(v - lastSavedSeconds) >= 5 else { return }
+        lastSavedSeconds = v
+        store.updatePlaySeconds(work: work, chapterId: chapter.id,
+                                seconds: v, force: true)
+    }
 
     var body: some View {
         Group {
@@ -1744,6 +1921,10 @@ struct DramaPlayer: View {
             if !visible, isSeeking { finishSeek() }
         }
         .onDisappear {
+            // 退出前补记确切秒数（节流可能差 <5 秒）
+            if let t = player?.currentTime().seconds, t.isFinite {
+                saveSeconds(t, force: true)
+            }
             player?.pause()
             removeObserver()
         }
@@ -1915,6 +2096,7 @@ struct DramaPlayer: View {
                 if seq == seekSeq {
                     currentTime = target
                     isSeeking = false
+                    saveSeconds(target, force: true)
                 }
             }
         }
@@ -1926,6 +2108,8 @@ struct DramaPlayer: View {
         if isPlaying {
             player.pause()
             isPlaying = false
+            let t = player.currentTime().seconds
+            if t.isFinite { saveSeconds(t, force: true) }
         } else {
             if duration > 0, currentTime >= duration - 0.5 {
                 player.seek(to: .zero)
@@ -1968,6 +2152,30 @@ struct DramaPlayer: View {
             let p = AVPlayer(playerItem: item)
             player = p
             error = nil
+            // 书架直达恢复上次秒数：先 seek 再起播，
+            // 不先播片头再跳；已接近片尾则从头播
+            var resume = startSeconds
+            if resume > 3,
+               let dur = try? await asset.load(.duration).seconds,
+               dur.isFinite, dur > 0, resume >= dur - 5 {
+                resume = 0
+            }
+            guard seq == loadSeq else { return }
+            if resume > 3 {
+                currentTime = resume
+                await withCheckedContinuation { cont in
+                    p.seek(to: CMTime(seconds: resume,
+                                      preferredTimescale: 600),
+                           toleranceBefore: CMTime(
+                               seconds: 1, preferredTimescale: 600),
+                           toleranceAfter: CMTime(
+                               seconds: 1, preferredTimescale: 600)) { _ in
+                        cont.resume()
+                    }
+                }
+                guard seq == loadSeq else { return }
+            }
+            lastSavedSeconds = resume
             p.rate = Float(rate)
             isPlaying = true
             onPlaying()
@@ -2007,6 +2215,11 @@ struct DramaPlayer: View {
                 if let d = p.currentItem?.duration.seconds,
                    d.isFinite, d > 0 {
                     duration = d
+                }
+                // 播放秒数约 5 秒落盘一次（拖进度中不存，
+                // 松手 finishSeek 存落点）
+                if !isSeeking, time.seconds.isFinite {
+                    saveSeconds(time.seconds)
                 }
                 isPlaying = p.timeControlStatus == .playing
                     || p.rate > 0

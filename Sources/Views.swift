@@ -177,7 +177,24 @@ struct ShelfView: View {
     @ObservedObject var store = Store.shared
     @State private var filter = 0
     @State private var selected = Set<String>()
+    // 书架点开直达内容（不经详情）：拉目录后全屏进
+    // 阅读器/播放器并恢复上次进度；长按菜单进详情
+    @State private var direct: DirectOpen?
+    @State private var openingId: String?
+    @State private var openError: String?
+    // 长按菜单「查看详情」的跳转目标（菜单里直接放
+    // NavigationLink 部分系统版本不跳转，走状态驱动）
+    @State private var detailWork: Work?
     private var organizing: Bool { store.organizeShelf }
+
+    struct DirectOpen: Identifiable {
+        let work: Work
+        let chapters: [Chapter]
+        let start: Chapter
+        let position: Double
+        let seconds: Double
+        var id: String { work.kind.rawValue + ":" + work.id }
+    }
 
     private var items: [ShelfItem] {
         let all = store.sortedShelf
@@ -262,6 +279,58 @@ struct ShelfView: View {
                 .padding(.bottom, 12)
             }
         }
+        .fullScreenCover(item: $direct) { d in
+            ReaderView(work: d.work, chapters: d.chapters,
+                       start: d.start, startPosition: d.position,
+                       startSeconds: d.seconds)
+        }
+        .navigationDestination(item: $detailWork) { w in
+            DetailView(work: w)
+        }
+        .alert("打开失败", isPresented: Binding(
+            get: { openError != nil },
+            set: { if !$0 { openError = nil } })) {
+            Button("好", role: .cancel) {}
+        } message: {
+            Text(openError ?? "")
+        }
+    }
+
+    /// 点开直达：拉目录（与详情页同一接口），定位上次
+    /// 章/集（id 优先，目录变动 id 对不上时按序号钳制，
+    /// 位置/秒数只在 id 对上时恢复），直接进内容。
+    @MainActor private func openDirect(_ item: ShelfItem) async {
+        guard openingId == nil else { return }
+        openingId = item.id
+        defer { openingId = nil }
+        do {
+            let chapters: [Chapter]
+            switch item.work.kind {
+            case .novel:
+                chapters = try await API.novelChapters(item.work.id)
+            case .manga:
+                chapters = try await API.appDirectory(
+                    bookId: item.work.id, kind: .manga)
+            case .drama:
+                chapters = try await API.dramaDetail(
+                    seriesId: item.work.id).chapters
+            }
+            guard let first = chapters.first else {
+                openError = "目录为空，长按可进详情页重试"
+                return
+            }
+            let matched = chapters.first { $0.id == item.chapterId }
+            let start = matched ?? (item.chapterId.isEmpty
+                ? first
+                : chapters[min(max(item.chapterIndex, 0),
+                               chapters.count - 1)])
+            direct = DirectOpen(
+                work: item.work, chapters: chapters, start: start,
+                position: matched != nil ? item.position : 0,
+                seconds: matched != nil ? item.playSeconds : 0)
+        } catch {
+            openError = "\(error.localizedDescription)\n长按可进详情页重试"
+        }
     }
 
     @ViewBuilder
@@ -286,21 +355,55 @@ struct ShelfView: View {
                 }
             }
             .buttonStyle(.plain)
-        } else {
+        } else if item.work.id.hasPrefix("local:") {
+            // 本地书阅读未支持，点开仍进详情占位页
             NavigationLink(value: item.work) {
-                if store.settings.shelfGrid {
-                    WorkCard(work: item.work, percent: item.percent,
-                             showPercent: store.settings.showPercent)
-                } else {
-                    WorkRow(work: item.work)
-                }
+                shelfCellLabel(item)
             }
             .buttonStyle(.plain)
-            .contextMenu {
-                Button("移出书架", role: .destructive) {
-                    store.removeFromShelf([item.id])
-                }
+            .contextMenu { shelfMenu(item) }
+        } else {
+            // 点开直达上次进度（小说阅读器/漫画/短剧播放器），
+            // 不经详情页；详情入口在长按菜单
+            Button {
+                Task { await openDirect(item) }
+            } label: {
+                shelfCellLabel(item)
+                    .overlay {
+                        if openingId == item.id {
+                            ProgressView()
+                                .padding(10)
+                                .background(.ultraThinMaterial,
+                                            in: Circle())
+                        }
+                    }
             }
+            .buttonStyle(.plain)
+            .disabled(openingId != nil)
+            .contextMenu { shelfMenu(item) }
+        }
+    }
+
+    @ViewBuilder
+    private func shelfCellLabel(_ item: ShelfItem) -> some View {
+        if store.settings.shelfGrid {
+            WorkCard(work: item.work, percent: item.percent,
+                     showPercent: store.settings.showPercent)
+        } else {
+            WorkRow(work: item.work)
+        }
+    }
+
+    /// 长按菜单：详情入口保留在这里（点开已改直达内容）
+    @ViewBuilder
+    private func shelfMenu(_ item: ShelfItem) -> some View {
+        Button {
+            detailWork = item.work
+        } label: {
+            Label("查看详情", systemImage: "info.circle")
+        }
+        Button("移出书架", role: .destructive) {
+            store.removeFromShelf([item.id])
         }
     }
 }
@@ -431,6 +534,9 @@ struct DetailView: View {
     @State private var loading = true
     @State private var error: String?
     @State private var reading: Chapter?
+    // 开始阅读/播放恢复的上次位置/秒数；目录/选集点选清零从头
+    @State private var readingPosition: Double = 0
+    @State private var readingSeconds: Double = 0
     private var isLocal: Bool { work.id.hasPrefix("local:") }
 
     var body: some View {
@@ -445,7 +551,9 @@ struct DetailView: View {
         .navigationTitle(work.title)
         .navigationBarTitleDisplayMode(.inline)
         .fullScreenCover(item: $reading) { ch in
-            ReaderView(work: work, chapters: chapters, start: ch)
+            ReaderView(work: work, chapters: chapters, start: ch,
+                       startPosition: readingPosition,
+                       startSeconds: readingSeconds)
         }
         .task { await load() }
     }
@@ -453,10 +561,22 @@ struct DetailView: View {
     private func startReading() {
         if let p = store.progress(for: work),
            let ch = chapters.first(where: { $0.id == p.chapterId }) {
+            // 继续上次：章/集 + 章内位置/播放秒数一起恢复
+            readingPosition = p.position
+            readingSeconds = p.playSeconds
             reading = ch
         } else {
+            readingPosition = 0
+            readingSeconds = 0
             reading = chapters.first
         }
+    }
+
+    /// 目录/选集点选：从该章/集开头开始，不套旧位置
+    private func openChapter(_ ch: Chapter) {
+        readingPosition = 0
+        readingSeconds = 0
+        reading = ch
     }
 
     private func toggleShelf() {
@@ -596,7 +716,7 @@ struct DetailView: View {
                                         .flexible(), spacing: 10),
                                     count: 4), spacing: 10) {
                                     ForEach(chapters) { ch in
-                                        Button { reading = ch } label: {
+                                        Button { openChapter(ch) } label: {
                                             Text(ch.title)
                                                 .font(.subheadline)
                                                 .foregroundColor(.white)
@@ -729,7 +849,7 @@ struct DetailView: View {
                 } else {
                     LazyVStack(spacing: 0) {
                         ForEach(chapters) { ch in
-                            Button { reading = ch } label: {
+                            Button { openChapter(ch) } label: {
                                 HStack {
                                     Text(ch.title).lineLimit(1)
                                         .foregroundColor(.primary)

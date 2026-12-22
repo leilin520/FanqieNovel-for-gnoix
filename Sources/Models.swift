@@ -47,6 +47,11 @@ struct ShelfItem: Identifiable, Codable {
     var chapterIndex: Int = 0
     var chapterTitle: String = ""
     var percent: Double = 0
+    /// 章内位置 0...1（小说滚动/分页进度、漫画滚动进度），
+    /// 书架点开直达时恢复到上次位置；旧存档缺字段走 0
+    var position: Double = 0
+    /// 短剧上次播放秒数（集内位置），直达播放时 seek 恢复
+    var playSeconds: Double = 0
     var updatedAt: Double = Date().timeIntervalSince1970
     var addedAt: Double = Date().timeIntervalSince1970
     var id: String { work.kind.rawValue + ":" + work.id }
@@ -159,7 +164,8 @@ extension Chapter {
 
 extension ShelfItem {
     enum CodingKeys: String, CodingKey {
-        case work, chapterId, chapterIndex, chapterTitle, percent, updatedAt, addedAt
+        case work, chapterId, chapterIndex, chapterTitle, percent
+        case position, playSeconds, updatedAt, addedAt
     }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -169,6 +175,8 @@ extension ShelfItem {
         chapterIndex = try c.decodeIfPresent(Int.self, forKey: .chapterIndex) ?? 0
         chapterTitle = try c.decodeIfPresent(String.self, forKey: .chapterTitle) ?? ""
         percent = try c.decodeIfPresent(Double.self, forKey: .percent) ?? 0
+        position = try c.decodeIfPresent(Double.self, forKey: .position) ?? 0
+        playSeconds = try c.decodeIfPresent(Double.self, forKey: .playSeconds) ?? 0
         updatedAt = try c.decodeIfPresent(Double.self, forKey: .updatedAt) ?? 0
         addedAt = try c.decodeIfPresent(Double.self, forKey: .addedAt) ?? 0
     }
