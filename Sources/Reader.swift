@@ -58,6 +58,11 @@ struct ReaderView: View {
     /// 目录来自缓存时的年龄（秒）；非 nil 且够旧时后台
     /// 刷新目录并回写（见 refreshChaptersIfStale）
     let chaptersCacheAge: TimeInterval?
+    /// 会话进度同步回呈现方：锁屏/切后台后宿主可能重建
+    /// 视图层级，fullScreenCover 会按呈现项的起始章重新
+    /// 建阅读器——呈现项必须跟着当前章/位置走，否则跳回
+    /// 打开时的旧章。参数：当前章、章内位置（小说/漫画）
+    var onSessionChange: (Chapter, Double) -> Void = { _, _ in }
     @State var current: Chapter
     @ObservedObject var store = Store.shared
     @Environment(\.dismiss) private var dismiss
@@ -70,6 +75,14 @@ struct ReaderView: View {
     // 恢复位置只认起始章且只用一次：切走再切回不重套
     @State private var resumeChapterId: String
     @State private var resumeArmed = true
+    // 目录后台刷新只跑一次：锁屏解锁视图重现会重跑 .task，
+    // 反复刷新回写可能把当前章对齐到变动后的目录
+    @State private var didRefreshChapters = false
+    // 最近章内位置（子阅读器上报），同步呈现项/进后台落盘用
+    @State private var lastPosition: Double = 0
+    @State private var reportedChapterId = ""
+    @State private var reportedPosition: Double = -1
+    @Environment(\.scenePhase) private var scenePhase
 
     init(work: Work, chapters: [Chapter], start: Chapter,
          startPosition: Double = 0, startSeconds: Double = 0,
@@ -115,10 +128,12 @@ struct ReaderView: View {
                                 onNextChapter: { step(1) },
                                 onToggleChrome: {
                                     withAnimation { showChrome.toggle() }
-                                })
+                                },
+                                onPosition: { notePosition($0) })
                 case .manga:
                     MangaReader(work: work, chapter: current,
-                                initialFraction: resumePosition)
+                                initialFraction: resumePosition,
+                                onPosition: { notePosition($0) })
                 case .drama:
                     DramaPlayer(work: work, chapter: current,
                                 startSeconds: resumeSeconds,
@@ -181,9 +196,20 @@ struct ReaderView: View {
         }
         .task { await refreshChaptersIfStale() }
         .onDisappear { hideTask?.cancel() }
+        .onChange(of: scenePhase) { phase in
+            // 锁屏/切后台：onDisappear 不一定触发，先把当前
+            // 章与位置落盘并同步呈现项，解锁重建也接得上
+            if phase != .active {
+                store.updateProgress(work: work, chapter: current,
+                                     total: chapters.count)
+                reportSession(force: true)
+            }
+        }
         .onChange(of: current) { ch in
             // 切章后起始章的恢复位置作废（切回从头/落末页）
             resumeArmed = false
+            lastPosition = 0
+            reportSession(force: true)
             store.updateProgress(work: work, chapter: ch, total: chapters.count)
             if work.kind == .drama {
                 showChromeNow()
@@ -269,11 +295,30 @@ struct ReaderView: View {
         .background(.ultraThinMaterial)
     }
 
+    /// 子阅读器上报章内位置：记下最近值，变化够大才同步
+    /// 呈现项（避免每帧重绘呈现方）
+    private func notePosition(_ f: Double) {
+        lastPosition = f
+        // 进后台时子阅读器的上报可能是最后一笔，强制同步
+        reportSession(force: scenePhase != .active)
+    }
+
+    private func reportSession(force: Bool) {
+        guard force || reportedChapterId != current.id
+                || abs(lastPosition - reportedPosition) >= 0.02
+        else { return }
+        reportedChapterId = current.id
+        reportedPosition = lastPosition
+        onSessionChange(current, lastPosition)
+    }
+
     /// 缓存目录后台刷新回写：拉到新目录且当前章还在
     /// （或条数变多）才替换，当前章按 id 对齐新 index，
     /// 不打断正在看的章/集；新目录对不上当前章又没变多
     /// 时不换，避免目录闪变/串章
     @MainActor private func refreshChaptersIfStale() async {
+        guard !didRefreshChapters else { return }
+        didRefreshChapters = true
         guard let age = chaptersCacheAge, age >= 300 else { return }
         guard let fresh = await API.refreshChaptersInBackground(
             kind: work.kind, id: work.id, age: age),
@@ -283,9 +328,10 @@ struct ReaderView: View {
             if cur.index != current.index { current = cur }
             store.updateProgress(work: work, chapter: current,
                                  total: chapters.count)
-        } else if fresh.count > chapters.count {
-            chapters = fresh
         }
+        // 当前章在新目录里对不上时整份不换：换了目录而
+        // current 还指旧条目，上一/下一章会按旧 index
+        // 落到错章（锁屏后刷新回写跳章的来源之一）
     }
 
     private func step(_ d: Int) {
@@ -309,7 +355,12 @@ struct NovelReader: View {
     var onPrevChapter: () -> Void = {}
     var onNextChapter: () -> Void = {}
     var onToggleChrome: () -> Void = {}
+    var onPosition: (Double) -> Void = { _ in }
     @ObservedObject var store = Store.shared
+    @Environment(\.scenePhase) private var scenePhase
+    // 已加载完成的章节 id：锁屏解锁视图重现会重跑
+    // .task(id:)，同章已加载不得重载重置页码/位置
+    @State private var loadedChapterId: String?
     // 分页模式状态
     @State private var pageIndex = 0
     @State private var dragX: CGFloat = 0
@@ -335,7 +386,14 @@ struct NovelReader: View {
     @State private var viewportHeight: CGFloat = 0
     // 分页结果缓存（引用型，渲染中可写）：精确测量分页较贵，
     // 拖动翻页每帧重算会卡，输入不变直接复用
-    final class PageCache { var key = ""; var pages: [[String]] = [] }
+    /// 分页片段：paraStart 标记是否段落开头。长段切分后
+    /// 跨页的续段 paraStart=false，页首不缩进；只有段落
+    /// 开头才首行缩进
+    struct PagePara {
+        let text: String
+        let paraStart: Bool
+    }
+    final class PageCache { var key = ""; var pages: [[PagePara]] = [] }
     @State private var pageCache = PageCache()
     @State private var loadSeq = 0
 
@@ -457,6 +515,16 @@ struct NovelReader: View {
         .onChange(of: chapterFraction) { f in
             store.updatePosition(work: work, chapterId: chapter.id,
                                  position: f)
+            onPosition(f)
+        }
+        .onChange(of: scenePhase) { phase in
+            if phase != .active {
+                store.updatePosition(work: work,
+                                     chapterId: chapter.id,
+                                     position: chapterFraction,
+                                     force: true)
+                onPosition(chapterFraction)
+            }
         }
         .onDisappear {
             // 退出补最后一笔（节流可能差 <1%）；恢复未落地
@@ -478,7 +546,9 @@ struct NovelReader: View {
                 .contentShape(Rectangle())
                 .onTapGesture { onToggleChrome() }
         } else if let error {
-            LoadStateView(message: error) { Task { await load() } }
+            LoadStateView(message: error) {
+                Task { await load(force: true) }
+            }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .contentShape(Rectangle())
                 .onTapGesture { onToggleChrome() }
@@ -609,7 +679,8 @@ struct NovelReader: View {
     /// 实测每段高度，按页高填满，长段二分切分填满本页，
     /// 页末只剩不到一行空白（旧估算分页留白约 1/3 页）。
     private func measuredHeight(_ text: String, width: CGFloat,
-                                title: Bool = false) -> CGFloat {
+                                title: Bool = false,
+                                indent: Bool = true) -> CGFloat {
         let weights: [UIFont.Weight] = [.light, .regular, .bold]
         let aligns: [NSTextAlignment] = [.justified, .left, .center, .right]
         let style = NSMutableParagraphStyle()
@@ -617,7 +688,7 @@ struct NovelReader: View {
             : aligns[clamped(rs.alignIndex, 0, aligns.count - 1)]
         style.lineSpacing = title ? 0 : CGFloat(effectiveLineSpacing)
         style.lineBreakMode = .byWordWrapping
-        style.firstLineHeadIndent = title ? 0
+        style.firstLineHeadIndent = (title || !indent) ? 0
             : CGFloat(rs.indentChars * rs.fontSize)
         let font = title
             ? UIFont.systemFont(ofSize: CGFloat(rs.fontSize * rs.titleScale),
@@ -639,10 +710,12 @@ struct NovelReader: View {
         return ceil(rect.height)
     }
 
-    private func paginate() -> [[String]] {
+    private func paginate() -> [[PagePara]] {
         guard pageSize.width > 50, pageSize.height > 50,
               !paras.isEmpty else {
-            return paras.isEmpty ? [[]] : [paras]
+            return paras.isEmpty
+                ? [[]]
+                : [paras.map { PagePara(text: $0, paraStart: true) }]
         }
         let key = "\(chapter.id)|\(paras.count)|"
             + "\(paras.joined().hashValue)|\(displayTitle)|"
@@ -670,21 +743,25 @@ struct NovelReader: View {
             : CGFloat(rs.paragraphSpacing)
         let lineHeight = measuredHeight("字", width: textWidth)
 
-        var pages: [[String]] = []
-        var page: [String] = []
+        var pages: [[PagePara]] = []
+        var page: [PagePara] = []
         var used = measuredHeight(displayTitle, width: textWidth,
                                   title: true)
             + CGFloat(rs.titleBottom)
         // 当前页还压着标题（首屏）：剩余不足一行时标题独占一页，
         // 不能强塞正文（溢出被裁的字下一页不会重现，等于丢字）
         var titlePending = true
-        var queue = paras
+        // 队列元素带段首标记：整段移页标记不变，切分后
+        // 续段标记 false（跨页页首不缩进）
+        var queue: [(String, Bool)] = paras.map { ($0, true) }
         while !queue.isEmpty {
-            let para = queue.removeFirst()
+            let (para, paraStart) = queue.removeFirst()
             let lead = page.isEmpty ? 0 : gap
-            let h = measuredHeight(para, width: textWidth)
+            let h = measuredHeight(para, width: textWidth,
+                                   indent: paraStart)
             if used + lead + h <= capacity {
-                page.append(para)
+                page.append(PagePara(text: para,
+                                     paraStart: paraStart))
                 used += lead + h
                 continue
             }
@@ -697,7 +774,7 @@ struct NovelReader: View {
                     page = []
                     used = 0
                     titlePending = false
-                    queue.insert(para, at: 0)
+                    queue.insert((para, paraStart), at: 0)
                     continue
                 }
             }
@@ -708,7 +785,8 @@ struct NovelReader: View {
             while lo <= hi {
                 let mid = (lo + hi) / 2
                 let chunk = String(chars[0..<mid])
-                if measuredHeight(chunk, width: textWidth) <= remain {
+                if measuredHeight(chunk, width: textWidth,
+                                  indent: paraStart) <= remain {
                     take = mid
                     lo = mid + 1
                 } else {
@@ -721,7 +799,7 @@ struct NovelReader: View {
                     page = []
                     used = 0
                     titlePending = false
-                    queue.insert(para, at: 0)
+                    queue.insert((para, paraStart), at: 0)
                     continue
                 }
                 // 空页也塞不下一行（极端边距/横屏矮屏）：只塞 1 字
@@ -729,10 +807,15 @@ struct NovelReader: View {
                 take = 1
             }
             if take >= chars.count {
-                page.append(para)
+                page.append(PagePara(text: para,
+                                     paraStart: paraStart))
             } else {
-                page.append(String(chars[0..<take]))
-                queue.insert(String(chars[take...]), at: 0)
+                page.append(PagePara(
+                    text: String(chars[0..<take]),
+                    paraStart: paraStart))
+                // 续段不是段落开头：下一页页首不缩进
+                queue.insert((String(chars[take...]), false),
+                             at: 0)
             }
             pages.append(page)
             page = []
@@ -884,7 +967,7 @@ struct NovelReader: View {
         }
     }
 
-    private func pageView(_ pageParas: [String],
+    private func pageView(_ pageParas: [PagePara],
                           isFirst: Bool,
                           isLast: Bool = false) -> some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -900,13 +983,16 @@ struct NovelReader: View {
                     .padding(.bottom, rs.titleBottom)
             }
             ForEach(Array(pageParas.enumerated()), id: \.offset) { idx, para in
-                ParaLabel(text: para,
+                ParaLabel(text: para.text,
                           fontSize: rs.fontSize,
                           weightIndex: rs.fontWeightIndex,
                           kerning: rs.charSpacing,
                           lineSpacing: effectiveLineSpacing,
                           alignIndex: rs.alignIndex,
-                          indentChars: rs.indentChars,
+                          // 只有段落开头缩进；跨页续段
+                          // 落在页首也不缩进
+                          indentChars: para.paraStart
+                              ? rs.indentChars : 0,
                           uiColor: textUIColor,
                           colorKey: textColorKey)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -1169,7 +1255,14 @@ struct NovelReader: View {
         }
     }
 
-    @MainActor private func load() async {
+    @MainActor private func load(force: Bool = false) async {
+        // 同章已加载（锁屏解锁/视图重现重跑 .task）：
+        // 不重载、不重置 pageIndex/chapterFraction，
+        // 否则解锁就跳回章首/旧位置
+        if !force, loadedChapterId == chapter.id, !paras.isEmpty {
+            loading = false
+            return
+        }
         let chapterId = chapter.id
         // 代次守卫：chapter 是结构体副本，拿它和 chapterId 比
         // 恒相等挡不住旧章；快速连翻时旧章结果不得覆盖新章
@@ -1192,6 +1285,7 @@ struct NovelReader: View {
             guard seq == loadSeq else { return }
             // 签名核心取到全文时 locked=false；只有回退 SSR 预览才提示
             title = r.title; text = r.text; locked = r.locked
+            loadedChapterId = chapterId
             reprocess()
         } catch {
             guard seq == loadSeq else { return }
@@ -1617,7 +1711,10 @@ struct MangaReader: View {
     let chapter: Chapter
     /// 书架直达恢复的话内位置 0...1（仅起始话非 0）
     var initialFraction: Double = 0
+    var onPosition: (Double) -> Void = { _ in }
     @ObservedObject var store = Store.shared
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var loadedChapterId: String?
     @State private var pages: [API.MangaPage] = []
     @State private var error: String?
     @State private var loading = true
@@ -1635,7 +1732,9 @@ struct MangaReader: View {
                 ProgressView()
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if let error {
-                LoadStateView(message: error) { Task { await load() } }
+                LoadStateView(message: error) {
+                    Task { await load(force: true) }
+                }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ScrollViewReader { scrollProxy in
@@ -1719,6 +1818,15 @@ struct MangaReader: View {
         .onChange(of: fraction) { f in
             store.updatePosition(work: work, chapterId: chapter.id,
                                  position: f)
+            onPosition(f)
+        }
+        .onChange(of: scenePhase) { phase in
+            if phase != .active {
+                store.updatePosition(work: work,
+                                     chapterId: chapter.id,
+                                     position: fraction, force: true)
+                onPosition(fraction)
+            }
         }
         .onDisappear {
             store.updatePosition(work: work, chapterId: chapter.id,
@@ -1726,7 +1834,12 @@ struct MangaReader: View {
         }
     }
 
-    @MainActor private func load() async {
+    @MainActor private func load(force: Bool = false) async {
+        // 同话已加载（锁屏解锁重跑 .task）不重载重置位置
+        if !force, loadedChapterId == chapter.id, !pages.isEmpty {
+            loading = false
+            return
+        }
         loadSeq += 1
         let seq = loadSeq
         loading = true; error = nil
@@ -1740,6 +1853,7 @@ struct MangaReader: View {
                                                  bookId: work.id)
             guard seq == loadSeq else { return }
             pages = list
+            loadedChapterId = chapter.id
         } catch {
             guard seq == loadSeq else { return }
             self.error = error.localizedDescription

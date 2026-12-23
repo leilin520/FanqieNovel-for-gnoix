@@ -268,9 +268,12 @@ struct ShelfView: View {
     struct DirectOpen: Identifiable {
         let work: Work
         let chapters: [Chapter]
-        let start: Chapter
-        let position: Double
-        let seconds: Double
+        // start/position 随阅读进度同步更新（id 稳定不变）：
+        // 锁屏后宿主重建层级时按最新章/位置重建阅读器，
+        // 不跳回打开时的旧章
+        var start: Chapter
+        var position: Double
+        var seconds: Double
         // 目录来自缓存时的年龄（秒）；nil=刚拉的新目录。
         // 阅读器据此后台刷新并回写新章/新集
         var cacheAge: TimeInterval? = nil
@@ -364,7 +367,15 @@ struct ShelfView: View {
             ReaderView(work: d.work, chapters: d.chapters,
                        start: d.start, startPosition: d.position,
                        startSeconds: d.seconds,
-                       chaptersCacheAge: d.cacheAge)
+                       chaptersCacheAge: d.cacheAge,
+                       onSessionChange: { ch, pos in
+                           guard direct?.work.id == d.work.id
+                           else { return }
+                           direct?.start = ch
+                           if d.work.kind != .drama {
+                               direct?.position = pos
+                           }
+                       })
         }
         .alert("打开失败", isPresented: Binding(
             get: { openError != nil },
@@ -424,8 +435,20 @@ struct ShelfView: View {
             return
         }
         do {
-            let chapters = try await API.fetchChapters(
-                kind: item.work.kind, id: item.work.id)
+            let chapters: [Chapter]
+            do {
+                chapters = try await API.fetchChapters(
+                    kind: item.work.kind, id: item.work.id)
+            } catch is CancellationError {
+                // 兜底：coalesced 已挡住加入已取消 flight，
+                // 但在途 op 内部（如签名核心取消标记跳过
+                // 排队调用）仍可能以 CancellationError 收尾，
+                // 而本次点开本身没被取消——不该弹「打开
+                // 失败」。此时旧 flight 已被其 defer 清掉，
+                // 自动重试一次即是全新拉取；再失败才报错。
+                chapters = try await API.fetchChapters(
+                    kind: item.work.kind, id: item.work.id)
+            }
             presentDirect(item, chapters: chapters)
         } catch {
             openError = "\(error.localizedDescription)\n长按可进详情页重试"
@@ -655,10 +678,16 @@ struct DetailView: View {
     @State private var chapters: [Chapter] = []
     @State private var loading = true
     @State private var error: String?
-    @State private var reading: Chapter?
-    // 开始阅读/播放恢复的上次位置/秒数；目录/选集点选清零从头
-    @State private var readingPosition: Double = 0
-    @State private var readingSeconds: Double = 0
+    // 阅读会话：id 稳定，chapter/position 随进度同步。
+    // 原先直接用 Chapter 做 fullScreenCover item，锁屏
+    // 重建按打开时的旧章恢复、切章改 item 又会重建封面
+    struct ReadingSession: Identifiable {
+        let id = UUID()
+        var chapter: Chapter
+        var position: Double = 0
+        var seconds: Double = 0
+    }
+    @State private var reading: ReadingSession?
     private var isLocal: Bool { work.id.hasPrefix("local:") }
 
     var body: some View {
@@ -672,10 +701,17 @@ struct DetailView: View {
         .toolbar(.visible, for: .navigationBar)
         .navigationTitle(work.title)
         .navigationBarTitleDisplayMode(.inline)
-        .fullScreenCover(item: $reading) { ch in
-            ReaderView(work: work, chapters: chapters, start: ch,
-                       startPosition: readingPosition,
-                       startSeconds: readingSeconds)
+        .fullScreenCover(item: $reading) { session in
+            ReaderView(work: work, chapters: chapters,
+                       start: session.chapter,
+                       startPosition: session.position,
+                       startSeconds: session.seconds,
+                       onSessionChange: { ch, pos in
+                           reading?.chapter = ch
+                           if work.kind != .drama {
+                               reading?.position = pos
+                           }
+                       })
         }
         .task { await load() }
     }
@@ -684,21 +720,17 @@ struct DetailView: View {
         if let p = store.progress(for: work),
            let ch = chapters.first(where: { $0.id == p.chapterId }) {
             // 继续上次：章/集 + 章内位置/播放秒数一起恢复
-            readingPosition = p.position
-            readingSeconds = p.playSeconds
-            reading = ch
-        } else {
-            readingPosition = 0
-            readingSeconds = 0
-            reading = chapters.first
+            reading = ReadingSession(chapter: ch,
+                                     position: p.position,
+                                     seconds: p.playSeconds)
+        } else if let first = chapters.first {
+            reading = ReadingSession(chapter: first)
         }
     }
 
     /// 目录/选集点选：从该章/集开头开始，不套旧位置
     private func openChapter(_ ch: Chapter) {
-        readingPosition = 0
-        readingSeconds = 0
-        reading = ch
+        reading = ReadingSession(chapter: ch)
     }
 
     private func toggleShelf() {

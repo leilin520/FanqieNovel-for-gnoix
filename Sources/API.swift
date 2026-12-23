@@ -271,11 +271,18 @@ enum API {
         /// 在途目录拉取：protected=false 表示只有预取在等，
         /// 预取被取消时可连带取消它（签名调用排队中会被
         /// Core 的取消标记跳过）；一旦有用户点开加入等待，
-        /// protected 置 true，预取取消不得带走它
+        /// protected 置 true，预取取消不得带走它。
+        /// cancelRequested 在锁内先于 task.cancel() 置位：
+        /// 取消决定与新加入者同锁串行化，加入者看到标记
+        /// 就换新 flight，不会加入一个已决定取消、只是
+        /// cancel() 还没落地的任务（protected/isCancelled
+        /// 单独查都有这个窗口）。protected 与
+        /// cancelRequested 只在 ChaptersCache.lock 内读写。
         private final class Flight: @unchecked Sendable {
             let token = UUID()
             var task: Task<[Chapter], Error>!
             var protected: Bool
+            var cancelRequested = false
             init(protected: Bool) { self.protected = protected }
         }
         private var inFlight: [String: Flight] = [:]
@@ -345,21 +352,29 @@ enum API {
         /// 搜索还要排在预取后面等一次；用户点开
         /// （skippable=false）加入即把在途任务置 protected，
         /// 预取取消带不走它。
+        /// 例外：openDirect 是先取消预取、再 fetchChapters
+        /// 加入的，预取的取消可能先于加入落地——此时在途
+        /// flight 已决定取消（cancelRequested/isCancelled），
+        /// 不能再加入等它（await 会直接抛 CancellationError
+        /// 弹「打开失败」），换一个新 flight 顶替它。旧
+        /// flight 的等待者（预取）照常收到取消，其 defer
+        /// 靠 token 校验不会删掉新条目。
         func coalesced(_ key: String, skippable: Bool = false,
                        _ op: @escaping @Sendable () async throws
                            -> [Chapter]) async throws -> [Chapter] {
             lock.lock()
             let flight: Flight
-            if let existing = inFlight[key] {
+            if let existing = inFlight[key],
+               !existing.cancelRequested,
+               !existing.task.isCancelled {
                 if !skippable { existing.protected = true }
                 flight = existing
-                lock.unlock()
             } else {
                 flight = Flight(protected: !skippable)
                 flight.task = Task { try await op() }
                 inFlight[key] = flight
-                lock.unlock()
             }
+            lock.unlock()
             defer {
                 lock.lock()
                 if inFlight[key]?.token == flight.token {
@@ -378,10 +393,20 @@ enum API {
                                              token: UUID) {
             lock.lock()
             let flight = inFlight[key]
-            let shouldCancel = flight?.token == token
-                && flight?.protected == false
+            var toCancel: Flight?
+            if let flight, flight.token == token,
+               !flight.protected {
+                // 标记必须在锁内、cancel() 之前置位：之后
+                // 加入者要么先于本决定加入（已置 protected，
+                // 走不到这里），要么看到标记换新 flight，
+                // 不存在「加入后才被这次取消带走」的窗口。
+                // cancel() 本身放锁外，避免取消处理链同步
+                // 回调时与本锁纠缠。
+                flight.cancelRequested = true
+                toCancel = flight
+            }
             lock.unlock()
-            if shouldCancel { flight?.task.cancel() }
+            toCancel?.task.cancel()
         }
     }
 
