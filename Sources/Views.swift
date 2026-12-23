@@ -292,45 +292,112 @@ struct ShelfView: View {
         }
     }
 
-    var body: some View {
+    // body 拆成独立子表达式：整条修饰链 + 无效参数曾让
+    // 编译器类型检查超时（1.6.4 CI），拆分后各自推断
+    private var filterChips: [String] {
+        let shelf: [ShelfItem] = store.shelf
+        let reading: Int = shelf.filter {
+            $0.percent > 0 && $0.percent < 0.999
+        }.count
+        let unread: Int = shelf.filter { $0.percent == 0 }.count
+        let finished: Int = shelf.filter {
+            $0.percent >= 0.999
+        }.count
+        return ["全部 \(shelf.count)", "在读 \(reading)",
+                "未读 \(unread)", "已读完 \(finished)",
+                "漫画", "短剧"]
+    }
+
+    private var openErrorPresented: Binding<Bool> {
+        Binding(get: { openError != nil },
+                set: { if !$0 { openError = nil } })
+    }
+
+    @ViewBuilder
+    private var shelfList: some View {
+        if items.isEmpty {
+            VStack(spacing: 10) {
+                Image(systemName: "books.vertical")
+                    .font(.largeTitle).foregroundColor(.secondary)
+                Text("书架为空，去书城找书加入书架")
+                    .foregroundColor(.secondary)
+            }
+            .frame(maxWidth: .infinity).padding(.vertical, 60)
+        } else if store.settings.shelfGrid {
+            LazyVGrid(columns: [GridItem(.adaptive(
+                minimum: 100 * store.settings.cardScale), spacing: 14)],
+                      spacing: 18) {
+                ForEach(items) { item in
+                    shelfCell(item)
+                }
+            }
+            .padding(.horizontal, 16)
+        } else {
+            LazyVStack(spacing: 4) {
+                ForEach(items) { item in
+                    shelfCell(item)
+                    Divider()
+                }
+            }
+            .padding(.horizontal, 16)
+        }
+    }
+
+    private var shelfScroll: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                ChipRow(items: ["全部 \(store.shelf.count)",
-                                "在读 \(store.shelf.filter { $0.percent > 0 && $0.percent < 0.999 }.count)",
-                                "未读 \(store.shelf.filter { $0.percent == 0 }.count)",
-                                "已读完 \(store.shelf.filter { $0.percent >= 0.999 }.count)",
-                                "漫画", "短剧"],
-                        selected: $filter)
-                if items.isEmpty {
-                    VStack(spacing: 10) {
-                        Image(systemName: "books.vertical")
-                            .font(.largeTitle).foregroundColor(.secondary)
-                        Text("书架为空，去书城找书加入书架")
-                            .foregroundColor(.secondary)
-                    }
-                    .frame(maxWidth: .infinity).padding(.vertical, 60)
-                } else if store.settings.shelfGrid {
-                    LazyVGrid(columns: [GridItem(.adaptive(
-                        minimum: 100 * store.settings.cardScale), spacing: 14)],
-                              spacing: 18) {
-                        ForEach(items) { item in
-                            shelfCell(item)
-                        }
-                    }
-                    .padding(.horizontal, 16)
-                } else {
-                    LazyVStack(spacing: 4) {
-                        ForEach(items) { item in
-                            shelfCell(item)
-                            Divider()
-                        }
-                    }
-                    .padding(.horizontal, 16)
-                }
+                ChipRow(items: filterChips, selected: $filter)
+                shelfList
             }
             .padding(.top, 8)
             .padding(.bottom, organizing ? 96 : 24)
         }
+    }
+
+    @ViewBuilder
+    private var organizeBar: some View {
+        if organizing {
+            HStack(spacing: 16) {
+                Button("完成") {
+                    store.organizeShelf = false
+                    selected = []
+                }
+                Spacer()
+                Text("已选 \(selected.count) 本")
+                    .font(.subheadline).foregroundColor(.secondary)
+                Spacer()
+                Button("删除所选", role: .destructive) {
+                    store.removeFromShelf(selected)
+                    selected = []
+                    store.organizeShelf = false
+                }
+                .disabled(selected.isEmpty)
+            }
+            .padding(.horizontal, 20).padding(.vertical, 12)
+            .background(.ultraThinMaterial, in: Capsule())
+            .shadow(color: .black.opacity(0.15), radius: 8, y: 2)
+            .padding(.horizontal, 16)
+            .padding(.bottom, 12)
+        }
+    }
+
+    private func directReader(_ d: DirectOpen) -> ReaderView {
+        ReaderView(work: d.work, chapters: d.chapters,
+                   start: d.start, startPosition: d.position,
+                   startSeconds: d.seconds,
+                   chaptersCacheAge: d.cacheAge,
+                   onSessionChange: { ch, pos in
+                       guard direct?.work.id == d.work.id
+                       else { return }
+                       direct?.start = ch
+                       if d.work.kind != .drama {
+                           direct?.position = pos
+                       }
+                   })
+    }
+
+    var body: some View {
+        shelfScroll
         // 前背景删除：不铺不透明白底，透出后面图片背景
         .background {
             BackgroundLayer(image: store.shelfBg,
@@ -338,48 +405,11 @@ struct ShelfView: View {
                 .ignoresSafeArea()
         }
         // 整理控制放页内底部悬浮条：导航栏隐藏，.toolbar 会被吞
-        .overlay(alignment: .bottom) {
-            if organizing {
-                HStack(spacing: 16) {
-                    Button("完成") {
-                        store.organizeShelf = false
-                        selected = []
-                    }
-                    Spacer()
-                    Text("已选 \(selected.count) 本")
-                        .font(.subheadline).foregroundColor(.secondary)
-                    Spacer()
-                    Button("删除所选", role: .destructive) {
-                        store.removeFromShelf(selected)
-                        selected = []
-                        store.organizeShelf = false
-                    }
-                    .disabled(selected.isEmpty)
-                }
-                .padding(.horizontal, 20).padding(.vertical, 12)
-                .background(.ultraThinMaterial, in: Capsule())
-                .shadow(color: .black.opacity(0.15), radius: 8, y: 2)
-                .padding(.horizontal, 16)
-                .padding(.bottom, 12)
-            }
-        }
+        .overlay(alignment: .bottom) { organizeBar }
         .fullScreenCover(item: $direct) { d in
-            ReaderView(work: d.work, chapters: d.chapters,
-                       start: d.start, startPosition: d.position,
-                       startSeconds: d.seconds,
-                       chaptersCacheAge: d.cacheAge,
-                       onSessionChange: { ch, pos in
-                           guard direct?.work.id == d.work.id
-                           else { return }
-                           direct?.start = ch
-                           if d.work.kind != .drama {
-                               direct?.position = pos
-                           }
-                       })
+            directReader(d)
         }
-        .alert("打开失败", isPresented: Binding(
-            get: { openError != nil },
-            set: { if !$0 { openError = nil } })) {
+        .alert("打开失败", isPresented: openErrorPresented) {
             Button("好", role: .cancel) {}
         } message: {
             Text(openError ?? "")

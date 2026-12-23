@@ -86,12 +86,15 @@ struct ReaderView: View {
 
     init(work: Work, chapters: [Chapter], start: Chapter,
          startPosition: Double = 0, startSeconds: Double = 0,
-         chaptersCacheAge: TimeInterval? = nil) {
+         chaptersCacheAge: TimeInterval? = nil,
+         onSessionChange: @escaping (Chapter, Double) -> Void
+             = { _, _ in }) {
         self.work = work
         _chapters = State(initialValue: chapters)
         self.startPosition = startPosition
         self.startSeconds = startSeconds
         self.chaptersCacheAge = chaptersCacheAge
+        self.onSessionChange = onSessionChange
         _current = State(initialValue: start)
         _resumeChapterId = State(initialValue: start.id)
     }
