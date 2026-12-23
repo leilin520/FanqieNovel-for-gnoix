@@ -367,6 +367,11 @@ enum PUA {
         0xE55B: "任",
     ]
     static func decode(_ s: String) -> String {
+        // 先解 HTML 实体再映射 PUA：实体也可能是 PUA
+        // 码点的数字形式（&#58376;），顺序反了映射不到。
+        // 标题/作者/简介/正文都走这里，实体乱码一并清掉
+        // （lei 真机：正文里 &#34; 没解码成引号）
+        let s = decodeEntities(s)
         var out = String()
         out.reserveCapacity(s.count)
         for scalar in s.unicodeScalars {
@@ -375,4 +380,97 @@ enum PUA {
         }
         return out
     }
+
+    /// HTML 实体解码：数字十进制 &#34;、十六进制 &#x22;、
+    /// 命名 &quot; 等。双重编码（&amp;#34;）反复解到稳定，
+    /// 最多三轮防死循环；未知命名实体原样保留，不吞字。
+    static func decodeEntities(_ raw: String) -> String {
+        guard raw.contains("&") else { return raw }
+        var text = raw
+        for _ in 0..<3 {
+            let decoded = decodeEntitiesOnce(text)
+            if decoded == text { break }
+            text = decoded
+        }
+        return text
+    }
+
+    private static func decodeEntitiesOnce(_ raw: String) -> String {
+        guard let re = try? NSRegularExpression(
+            pattern: "&(#(?:[xX][0-9a-fA-F]+|[0-9]+)"
+                + "|[a-zA-Z][a-zA-Z0-9]{1,31});")
+        else { return raw }
+        let ns = raw as NSString
+        let matches = re.matches(
+            in: raw, range: NSRange(location: 0, length: ns.length))
+        guard !matches.isEmpty else { return raw }
+        var out = ""
+        out.reserveCapacity(raw.count)
+        var cursor = 0
+        for m in matches {
+            if m.range.location > cursor {
+                out += ns.substring(
+                    with: NSRange(location: cursor,
+                                  length: m.range.location - cursor))
+            }
+            let body = ns.substring(with: m.range(at: 1))
+            out += entityValue(body) ?? ns.substring(with: m.range)
+            cursor = m.range.location + m.range.length
+        }
+        if cursor < ns.length {
+            out += ns.substring(from: cursor)
+        }
+        return out
+    }
+
+    private static func entityValue(_ body: String) -> String? {
+        if body.hasPrefix("#") {
+            let digits = body.dropFirst()
+            let value: UInt32?
+            if digits.hasPrefix("x") || digits.hasPrefix("X") {
+                value = UInt32(digits.dropFirst(), radix: 16)
+            } else {
+                value = UInt32(digits, radix: 10)
+            }
+            guard let value else { return nil }
+            // 控制字符（除制表/换行）直接去掉，不进正文
+            if value < 32, value != 9, value != 10, value != 13 {
+                return ""
+            }
+            guard let scalar = Unicode.Scalar(value) else {
+                return nil
+            }
+            return String(scalar)
+        }
+        return namedEntities[body]
+    }
+
+    private static let namedEntities: [String: String] = [
+        "nbsp": " ", "lt": "<", "gt": ">", "quot": "\"",
+        "apos": "'", "amp": "&", "copy": "©", "reg": "®",
+        "trade": "™", "hellip": "…", "mdash": "—",
+        "ndash": "–", "lsquo": "‘", "rsquo": "’",
+        "ldquo": "“", "rdquo": "”", "laquo": "«",
+        "raquo": "»", "middot": "·", "bull": "•",
+        "deg": "°", "plusmn": "±", "times": "×",
+        "divide": "÷", "cent": "¢", "pound": "£",
+        "yen": "¥", "euro": "€", "sect": "§", "para": "¶",
+        "dagger": "†", "Dagger": "‡", "permil": "‰",
+        "prime": "′", "Prime": "″", "larr": "←",
+        "rarr": "→", "uarr": "↑", "darr": "↓",
+        "harr": "↔", "minus": "−", "lowast": "∗",
+        "radic": "√", "infin": "∞", "cap": "∩", "cup": "∪",
+        "ne": "≠", "equiv": "≡", "le": "≤", "ge": "≥",
+        "alpha": "α", "beta": "β", "gamma": "γ",
+        "delta": "δ", "epsilon": "ε", "theta": "θ",
+        "lambda": "λ", "mu": "μ", "pi": "π", "sigma": "σ",
+        "tau": "τ", "phi": "φ", "omega": "ω",
+        "Alpha": "Α", "Beta": "Β", "Gamma": "Γ",
+        "Delta": "Δ", "Theta": "Θ", "Lambda": "Λ",
+        "Pi": "Π", "Sigma": "Σ", "Phi": "Φ", "Omega": "Ω",
+        "ensp": " ", "emsp": " ", "thinsp": " ",
+        "zwnj": "", "zwj": "", "lrm": "", "rlm": "",
+        "sbquo": "‚", "bdquo": "„", "lsaquo": "‹",
+        "rsaquo": "›", "oline": "‾", "frasl": "⁄",
+    ]
 }

@@ -61,7 +61,8 @@ struct ReaderView: View {
     /// 会话进度同步回呈现方：锁屏/切后台后宿主可能重建
     /// 视图层级，fullScreenCover 会按呈现项的起始章重新
     /// 建阅读器——呈现项必须跟着当前章/位置走，否则跳回
-    /// 打开时的旧章。参数：当前章、章内位置（小说/漫画）
+    /// 打开时的旧章。参数：当前章、章内位置
+    /// （小说/漫画 0...1，短剧播放秒数）
     var onSessionChange: (Chapter, Double) -> Void = { _, _ in }
     @State var current: Chapter
     @ObservedObject var store = Store.shared
@@ -82,6 +83,10 @@ struct ReaderView: View {
     @State private var lastPosition: Double = 0
     @State private var reportedChapterId = ""
     @State private var reportedPosition: Double = -1
+    // 上一章 id：目录后台刷新把当前章对齐到新 index 时
+    // current 值会变但 id 不变，那不是切章，不得重置
+    // 位置/同步 0 回呈现项（锁屏后跳回章首的来源之一）
+    @State private var lastChapterId: String
     @Environment(\.scenePhase) private var scenePhase
 
     init(work: Work, chapters: [Chapter], start: Chapter,
@@ -97,15 +102,27 @@ struct ReaderView: View {
         self.onSessionChange = onSessionChange
         _current = State(initialValue: start)
         _resumeChapterId = State(initialValue: start.id)
+        _lastChapterId = State(initialValue: start.id)
     }
 
     /// 当前章应恢复的位置（非起始章/已切过章一律 0；
     /// id 判断同时挡住切章瞬间子视图先于 onChange 重绘）
     private var resumePosition: Double {
-        resumeArmed && current.id == resumeChapterId ? startPosition : 0
+        // 已上报过当前章位置（读过/切过章）就认最近值：
+        // 子阅读器被重建而本层还在时，起始位置已过期，
+        // 认它会跳回打开时的旧位置；切章瞬间上报的还是
+        // 旧章 id，走下面起始章判断，新章从头开始
+        if reportedChapterId == current.id { return lastPosition }
+        return resumeArmed && current.id == resumeChapterId
+            ? startPosition : 0
     }
     private var resumeSeconds: Double {
-        resumeArmed && current.id == resumeChapterId ? startSeconds : 0
+        // 同上：短剧锁屏重载播放器时认最近上报秒数，
+        // 切过集后起始秒数已过期（原先切集后锁屏解锁
+        // 重载从 0 播，就是这里被 resumeArmed 挡掉）
+        if reportedChapterId == current.id { return lastPosition }
+        return resumeArmed && current.id == resumeChapterId
+            ? startSeconds : 0
     }
 
     /// 状态栏实际是否显示（常显开关开，或 chrome 显示时）
@@ -143,7 +160,8 @@ struct ReaderView: View {
                                 chromeVisible: showChrome,
                                 onPlaying: { scheduleChromeHide() },
                                 onBlocked: { showChromeNow() },
-                                onInteract: { scheduleChromeHide() })
+                                onInteract: { scheduleChromeHide() },
+                                onSeconds: { noteSeconds($0) })
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -209,6 +227,14 @@ struct ReaderView: View {
             }
         }
         .onChange(of: current) { ch in
+            // 同章仅 index 对齐（目录后台刷新）：不是切章，
+            // 不重置位置、不把 0 同步回呈现项，只更新总数
+            guard ch.id != lastChapterId else {
+                store.updateProgress(work: work, chapter: ch,
+                                     total: chapters.count)
+                return
+            }
+            lastChapterId = ch.id
             // 切章后起始章的恢复位置作废（切回从头/落末页）
             resumeArmed = false
             lastPosition = 0
@@ -306,6 +332,14 @@ struct ReaderView: View {
         reportSession(force: scenePhase != .active)
     }
 
+    /// 短剧播放秒数上报（播放器已按约 5 秒/强制节流）：
+    /// 同步呈现项的 seconds，锁屏重建/重载按最近秒数
+    /// 续播，不跳回打开时的秒数或集首
+    private func noteSeconds(_ sec: Double) {
+        lastPosition = sec
+        reportSession(force: true)
+    }
+
     private func reportSession(force: Bool) {
         guard force || reportedChapterId != current.id
                 || abs(lastPosition - reportedPosition) >= 0.02
@@ -399,6 +433,11 @@ struct NovelReader: View {
     final class PageCache { var key = ""; var pages: [[PagePara]] = [] }
     @State private var pageCache = PageCache()
     @State private var loadSeq = 0
+    // 试读预览升级全文时递增，强制滚动/分页容器重建
+    // 以消费待恢复位置（同章 id 不变，onAppear 不重跑）
+    @State private var contentEpoch = 0
+    @State private var upgradingLocked = false
+    @State private var lockedRetryCount = 0
 
     private var rs: ReaderSettings { store.settings.reader }
     private var bgColors: [Color] {
@@ -514,26 +553,39 @@ struct NovelReader: View {
             lastPageMode = mode
         }
         // 章内位置落盘（书架直达恢复用）：滚动靠测量节流、
-        // 分页靠翻页同步，这里统一写，Store 再按 1% 节流
+        // 分页靠翻页同步，这里统一写，Store 再按 1% 节流。
+        // 试读预览时不落盘/不上报：预览只有一页，进度会
+        // 被同步成 0，把全文时存好的位置冲掉
         .onChange(of: chapterFraction) { f in
+            guard !locked else { return }
             store.updatePosition(work: work, chapterId: chapter.id,
                                  position: f)
             onPosition(f)
         }
         .onChange(of: scenePhase) { phase in
             if phase != .active {
-                store.updatePosition(work: work,
-                                     chapterId: chapter.id,
-                                     position: chapterFraction,
-                                     force: true)
-                onPosition(chapterFraction)
+                if !locked {
+                    store.updatePosition(work: work,
+                                         chapterId: chapter.id,
+                                         position: chapterFraction,
+                                         force: true)
+                    onPosition(chapterFraction)
+                }
+            } else if locked {
+                // 解锁回前台且还在试读预览：再试升级全文
+                // （长锁屏后核心/网络刚醒，第一次常失败）
+                Task { await upgradeLocked() }
             }
         }
         .onDisappear {
             // 退出补最后一笔（节流可能差 <1%）；恢复未落地
-            // 时 chapterFraction 仍是目标值，写回无害
-            store.updatePosition(work: work, chapterId: chapter.id,
-                                 position: chapterFraction, force: true)
+            // 时 chapterFraction 仍是目标值，写回无害；
+            // 试读预览不写，保住全文位置
+            if !locked {
+                store.updatePosition(work: work, chapterId: chapter.id,
+                                     position: chapterFraction,
+                                     force: true)
+            }
         }
         .onAppear { lastPageMode = rs.pageModeIndex }
         .onAppear { UIDevice.current.isBatteryMonitoringEnabled = true }
@@ -649,7 +701,7 @@ struct NovelReader: View {
                     chapterFraction = f
                 }
             }
-            .id(chapter.id)
+            .id("\(chapter.id)-\(contentEpoch)")
             .onAppear {
                 // 分页切回滚动：按切换前章节进度恢复滚动位置
                 if let f = pendingFraction, f > 0.01,
@@ -931,7 +983,7 @@ struct NovelReader: View {
                 syncPageFraction(count)
             }
         }
-        .id(chapter.id)
+        .id("\(chapter.id)-\(contentEpoch)")
     }
 
     /// 分页就绪后应用待恢复位置：进上一章落末页优先，
@@ -1261,11 +1313,14 @@ struct NovelReader: View {
     @MainActor private func load(force: Bool = false) async {
         // 同章已加载（锁屏解锁/视图重现重跑 .task）：
         // 不重载、不重置 pageIndex/chapterFraction，
-        // 否则解锁就跳回章首/旧位置
+        // 否则解锁就跳回章首/旧位置；但手里是试读预览
+        // 时要再试升级全文，不能标了已加载就永远预览
         if !force, loadedChapterId == chapter.id, !paras.isEmpty {
             loading = false
+            if locked { await upgradeLocked() }
             return
         }
+        lockedRetryCount = 0
         let chapterId = chapter.id
         // 代次守卫：chapter 是结构体副本，拿它和 chapterId 比
         // 恒相等挡不住旧章；快速连翻时旧章结果不得覆盖新章
@@ -1290,11 +1345,59 @@ struct NovelReader: View {
             title = r.title; text = r.text; locked = r.locked
             loadedChapterId = chapterId
             reprocess()
+            if locked { scheduleLockedRetry(chapterId: chapterId) }
         } catch {
             guard seq == loadSeq else { return }
             self.error = error.localizedDescription
         }
         if seq == loadSeq { loading = false }
+    }
+
+    /// 试读预览延迟重试升级：核心/网络刚醒第一次失败
+    /// 很常见，隔几秒再试（退避，最多四次），成功后
+    /// 原地换全文，不用退出重进章节
+    @MainActor private func scheduleLockedRetry(chapterId: String) {
+        guard lockedRetryCount < 4 else { return }
+        lockedRetryCount += 1
+        let delay = [4.0, 10.0, 25.0, 60.0][lockedRetryCount - 1]
+        Task { @MainActor in
+            try? await Task.sleep(
+                nanoseconds: UInt64(delay * 1_000_000_000))
+            guard locked, loadedChapterId == chapterId,
+                  chapter.id == chapterId else { return }
+            await upgradeLocked()
+        }
+    }
+
+    /// 把试读预览升级成全文：位置按「恢复位置与预览
+    /// 进度折算」取大者——长锁屏前读到 80% 就回 80%，
+    /// 新开预览读到预览末尾只折算到全文开头一小段
+    @MainActor private func upgradeLocked() async {
+        guard locked, !upgradingLocked,
+              loadedChapterId == chapter.id else { return }
+        upgradingLocked = true
+        defer { upgradingLocked = false }
+        let chapterId = chapter.id
+        guard let r = try? await API.novelContent(
+            itemId: chapterId, bookId: work.id),
+              !r.locked, !r.text.isEmpty,
+              locked, loadedChapterId == chapterId,
+              chapter.id == chapterId else {
+            if locked, loadedChapterId == chapterId {
+                scheduleLockedRetry(chapterId: chapterId)
+            }
+            return
+        }
+        let scaled = r.text.isEmpty ? 0
+            : chapterFraction * Double(text.count)
+                / Double(r.text.count)
+        let target = clamped(max(initialFraction, scaled), 0, 1)
+        title = r.title; text = r.text; locked = false
+        reprocess()
+        chapterFraction = target
+        pendingFraction = target > 0.01 ? target : nil
+        scrollRestoreTarget = target > 0.01 ? target : nil
+        contentEpoch += 1
     }
 }
 
@@ -2001,6 +2104,9 @@ struct DramaPlayer: View {
     var onBlocked: () -> Void = {}
     // 操作控件（拖进度/暂停/倍速）时重置上下栏自动隐藏计时
     var onInteract: () -> Void = {}
+    // 播放秒数上报（与落盘同节流）：同步呈现项供锁屏续播
+    var onSeconds: (Double) -> Void = { _ in }
+    @Environment(\.scenePhase) private var scenePhase
     @ObservedObject var store = Store.shared
     @State private var player: AVPlayer?
     @State private var error: String?
@@ -2042,6 +2148,7 @@ struct DramaPlayer: View {
         lastSavedSeconds = v
         store.updatePlaySeconds(work: work, chapterId: chapter.id,
                                 seconds: v, force: true)
+        onSeconds(v)
     }
 
     var body: some View {
@@ -2065,6 +2172,14 @@ struct DramaPlayer: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color.black)
         .task(id: chapter.id) { startLoad() }
+        .onChange(of: scenePhase) { phase in
+            // 锁屏/切后台：确切秒数落盘+上报呈现项，
+            // 解锁重载播放器按这里续播（节流值差 <5 秒）
+            if phase != .active, hasStarted,
+               let t = player?.currentTime().seconds, t.isFinite {
+                saveSeconds(t, force: true)
+            }
+        }
         .onChange(of: chromeVisible) { visible in
             // 自动隐藏把控件移除时 Slider 的 onEditingChanged(false)
             // 可能不回调，isSeeking 卡 true 进度条就冻结；这里收尾

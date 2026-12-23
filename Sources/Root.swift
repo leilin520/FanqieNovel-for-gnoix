@@ -422,7 +422,7 @@ struct SettingsView: View {
                     Toggle("按最近阅读排序", isOn: $store.settings.sortRecent)
                 }
                 Section("关于") {
-                    Text("番茄小说 1.6.5（Gnoix 插件）")
+                    Text("番茄小说 1.6.6（Gnoix 插件）")
                     Text("开发灵感来自 POf-L/Fanqie-novel-Downloader（该仓库无许可证、源码未公开，本插件全部重写，未使用其代码与图标）。内容来自番茄小说接口，签名核心（lvguo-core，GPL-3.0）支持锁定章节全文阅读、漫画与短剧播放；接口可能被风控拦截。")
                         .font(.footnote).foregroundColor(.secondary)
                 }

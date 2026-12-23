@@ -390,7 +390,9 @@ struct ShelfView: View {
                        guard direct?.work.id == d.work.id
                        else { return }
                        direct?.start = ch
-                       if d.work.kind != .drama {
+                       if d.work.kind == .drama {
+                           direct?.seconds = pos
+                       } else {
                            direct?.position = pos
                        }
                    })
@@ -738,7 +740,9 @@ struct DetailView: View {
                        startSeconds: session.seconds,
                        onSessionChange: { ch, pos in
                            reading?.chapter = ch
-                           if work.kind != .drama {
+                           if work.kind == .drama {
+                               reading?.seconds = pos
+                           } else {
                                reading?.position = pos
                            }
                        })

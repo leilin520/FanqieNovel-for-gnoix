@@ -2411,32 +2411,192 @@ enum API {
         return out
     }
 
-    /// 正文：先走签名核心 fanqie.content 解密全文（锁定章也可读），
-    /// xhtml 清洗后返回；核心失败回退 SSR reader.chapterData.content
-    /// + PUA 解码（锁定章 SSR 只给试读预览，此时 locked=true，
-    /// 界面提示稍后重试读全文）。bookId 即 work.id。
+    // MARK: 章节全文缓存（锁屏不降级）
+    /// 已取到的全文缓存：内存 + 磁盘 JSON（插件目录
+    /// content-cache.json），只存全文、永不存试读预览，
+    /// 存原文（xhtml / SSR content）每次命中重新清洗，
+    /// 清洗规则升级后旧缓存不留旧乱码。条目上限 60。
+    /// 长时间锁屏后宿主可能重建阅读器重新拉正文，签名
+    /// 核心一时失败（网络刚醒/registerkey 过期）旧版就
+    /// 降级成试读预览（lei 真机）；有缓存直接读全文，
+    /// 拉取失败/只拿到预览时也回退缓存，永不降级。
+    final class ContentCache: @unchecked Sendable {
+        static let shared = ContentCache()
+        struct Entry: Codable {
+            var at: Double
+            var title: String
+            var raw: String
+            var xhtml: Bool
+        }
+        private let lock = NSLock()
+        private var mem: [String: Entry] = [:]
+        private var loaded = false
+        private var refreshing: Set<String> = []
+        private var saveGen = 0
+        private let saveQueue = DispatchQueue(
+            label: "fanqie.content-cache", qos: .utility)
+        private init() {}
+        private var file: URL {
+            FanqieStorage.dir
+                .appendingPathComponent("content-cache.json")
+        }
+        private func loadDiskLocked() {
+            if loaded { return }
+            loaded = true
+            guard let d = try? Data(contentsOf: file),
+                  let dict = try? JSONDecoder().decode(
+                      [String: Entry].self, from: d) else { return }
+            for (k, v) in dict where mem[k] == nil { mem[k] = v }
+        }
+        /// 返回缓存与年龄秒；不过期删除（旧全文也比
+        /// 试读预览强，刷新失败时靠它兜底）
+        func get(_ key: String) -> (entry: Entry, age: TimeInterval)? {
+            lock.lock(); defer { lock.unlock() }
+            loadDiskLocked()
+            guard let e = mem[key], !e.raw.isEmpty else { return nil }
+            return (e, max(Date().timeIntervalSince1970 - e.at, 0))
+        }
+        func set(_ key: String, title: String, raw: String,
+                 xhtml: Bool) {
+            guard !raw.isEmpty else { return }
+            lock.lock()
+            loadDiskLocked()
+            mem[key] = Entry(at: Date().timeIntervalSince1970,
+                             title: title, raw: raw, xhtml: xhtml)
+            if mem.count > 60 {
+                let sorted = mem.sorted { $0.value.at < $1.value.at }
+                for (k, _) in sorted.prefix(mem.count - 60) {
+                    mem[k] = nil
+                }
+            }
+            saveGen += 1
+            let gen = saveGen
+            let snapshot = mem
+            lock.unlock()
+            saveQueue.async { [weak self] in
+                guard let self else { return }
+                self.lock.lock()
+                let latest = self.saveGen == gen
+                self.lock.unlock()
+                guard latest,
+                      let d = try? JSONEncoder().encode(snapshot)
+                else { return }
+                try? d.write(to: self.file, options: .atomic)
+            }
+        }
+        /// 后台刷新去重：同一章同时只跑一份
+        func beginRefresh(_ key: String) -> Bool {
+            lock.lock(); defer { lock.unlock() }
+            return refreshing.insert(key).inserted
+        }
+        func endRefresh(_ key: String) {
+            lock.lock(); refreshing.remove(key); lock.unlock()
+        }
+    }
+
+    static func contentKey(itemId: String, bookId: String) -> String {
+        bookId.isEmpty ? itemId : bookId + ":" + itemId
+    }
+
+    private static func parseCachedContent(
+        _ e: ContentCache.Entry) -> (title: String, text: String) {
+        if e.xhtml { return parseXHTMLChapter(e.raw) }
+        return (PUA.decode(e.title), cleanChapterText(e.raw))
+    }
+
+    /// 正文：先读全文缓存（7 天内直接返回，超 24h 后台
+    /// 刷新供下次用；超 7 天先拉新、失败回退旧缓存），
+    /// 无缓存走签名核心解密全文，核心失败回退 SSR
+    /// （锁定章只给试读预览，locked=true）。bookId 即 work.id。
     static func novelContent(itemId: String, bookId: String)
         async throws -> (title: String, text: String, locked: Bool) {
-        if !bookId.isEmpty,
-           let xhtml = try? await FanqieCore.shared.fanqieContent(
-               itemId: itemId, bookId: bookId),
-           !xhtml.isEmpty {
-            let parsed = parseXHTMLChapter(xhtml)
-            if !parsed.text.isEmpty {
+        let key = contentKey(itemId: itemId, bookId: bookId)
+        if let (entry, age) = ContentCache.shared.get(key) {
+            let parsed = parseCachedContent(entry)
+            if !parsed.text.isEmpty, age <= 7 * 24 * 3600 {
+                if age > 24 * 3600 {
+                    refreshContentInBackground(
+                        key: key, itemId: itemId, bookId: bookId)
+                }
                 return (parsed.title, parsed.text, false)
             }
         }
-        let s = try await initialState("\(web)/reader/\(itemId)")
-        let reader = s["reader"] as? [String: Any] ?? [:]
-        let cd = reader["chapterData"] as? [String: Any] ?? [:]
-        let raw = cd["content"] as? String ?? ""
-        guard !raw.isEmpty else { throw Err.parse }
-        let text = cleanChapterText(raw)
-        // 清洗后整章为空（纯样式/图片章）不能返回空文本让
-        // 阅读页空白无重试，抛错走错误页重试
-        guard !text.isEmpty else { throw Err.parse }
-        return (PUA.decode(str(cd, ["title"])), text,
-                (cd["isChapterLock"] as? Bool) ?? false)
+        return try await fetchNovelContent(itemId: itemId,
+                                           bookId: bookId)
+    }
+
+    private static func refreshContentInBackground(
+        key: String, itemId: String, bookId: String) {
+        guard ContentCache.shared.beginRefresh(key) else { return }
+        Task {
+            defer { ContentCache.shared.endRefresh(key) }
+            _ = try? await fetchNovelContent(itemId: itemId,
+                                             bookId: bookId)
+        }
+    }
+
+    /// 真拉正文并写全文缓存：签名核心重试三次（长锁屏
+    /// 解锁后网络/核心会话刚醒，第一次常失败，旧版一次
+    /// 失败就降级试读）；SSR 只拿到预览或拉取失败时，
+    /// 有旧全文缓存就回退它，永不把全文降级成预览。
+    private static func fetchNovelContent(itemId: String,
+                                          bookId: String)
+        async throws -> (title: String, text: String, locked: Bool) {
+        let key = contentKey(itemId: itemId, bookId: bookId)
+        if !bookId.isEmpty {
+            for attempt in 0..<3 {
+                if Task.isCancelled { throw CancellationError() }
+                if attempt > 0 {
+                    try await Task.sleep(
+                        nanoseconds: UInt64(attempt) * 800_000_000)
+                }
+                guard let xhtml = try? await FanqieCore.shared
+                    .fanqieContent(itemId: itemId, bookId: bookId),
+                      !xhtml.isEmpty else { continue }
+                let parsed = parseXHTMLChapter(xhtml)
+                if !parsed.text.isEmpty {
+                    ContentCache.shared.set(
+                        key, title: "", raw: xhtml, xhtml: true)
+                    return (parsed.title, parsed.text, false)
+                }
+            }
+            if Task.isCancelled { throw CancellationError() }
+        }
+        do {
+            let s = try await initialState("\(web)/reader/\(itemId)")
+            let reader = s["reader"] as? [String: Any] ?? [:]
+            let cd = reader["chapterData"] as? [String: Any] ?? [:]
+            let raw = cd["content"] as? String ?? ""
+            guard !raw.isEmpty else { throw Err.parse }
+            let text = cleanChapterText(raw)
+            // 清洗后整章为空（纯样式/图片章）不能返回空文本让
+            // 阅读页空白无重试，抛错走错误页重试
+            guard !text.isEmpty else { throw Err.parse }
+            let locked = (cd["isChapterLock"] as? Bool) ?? false
+            if locked {
+                // 只拿到试读预览：有旧全文就读旧全文
+                if let (entry, _) = ContentCache.shared.get(key) {
+                    let parsed = parseCachedContent(entry)
+                    if !parsed.text.isEmpty {
+                        return (parsed.title, parsed.text, false)
+                    }
+                }
+            } else {
+                ContentCache.shared.set(
+                    key, title: str(cd, ["title"]), raw: raw,
+                    xhtml: false)
+            }
+            return (PUA.decode(str(cd, ["title"])), text, locked)
+        } catch {
+            if error is CancellationError { throw error }
+            if let (entry, _) = ContentCache.shared.get(key) {
+                let parsed = parseCachedContent(entry)
+                if !parsed.text.isEmpty {
+                    return (parsed.title, parsed.text, false)
+                }
+            }
+            throw error
+        }
     }
 
     /// 解密 xhtml（h1 标题 + p/blk 段落）：h1 抽作标题并从正文
@@ -2471,23 +2631,48 @@ enum API {
             .replacingOccurrences(of: "<br/>", with: "\n")
             .replacingOccurrences(of: "<br />", with: "\n")
         text = text.replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression)
-        // HTML 实体（&amp; 最后解，避免二次展开）
-        text = text
-            .replacingOccurrences(of: "&nbsp;", with: " ")
-            .replacingOccurrences(of: "&lt;", with: "<")
-            .replacingOccurrences(of: "&gt;", with: ">")
-            .replacingOccurrences(of: "&quot;", with: "\"")
-            .replacingOccurrences(of: "&#39;", with: "'")
-            .replacingOccurrences(of: "&amp;", with: "&")
+        // HTML 实体全解码：&#34; / &#x22; / &quot; 及
+        // 双重编码 &amp;#34;（旧版只解几个命名实体，
+        // &#34; 原样留在正文里，lei 真机截图）
+        text = PUA.decodeEntities(text)
         text = PUA.decode(text)
+        // 试读预览在标签中间截断会剩孤立 < / 半截标签
+        // （lei 真机：预览末尾一行孤立「<」）；实体解码
+        // 出来的 &lt; 也可能拼出这种残片，一并清掉
+        text = stripTagFragments(text)
         // 标签剥完后仍可能剩裸 CSS（style 内容没被标签包住、
         // 或 SSR content 直接混入样式）：再清一遍 CSS 规则块
         // 与声明行，正文行不受影响
         text = stripBareCSS(text)
         let lines = text.split(separator: "\n")
             .map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { !$0.isEmpty && !isCSSLine($0) }
+            .filter {
+                !$0.isEmpty && !isCSSLine($0)
+                    && !["<", ">", "</", "<>", "< >"].contains($0)
+            }
         return lines.joined(separator: "\n")
+    }
+
+    /// 清截断残片：行尾/文末的半截已知标签（<p class=…）、
+    /// 行尾孤立的单个 <、文末半截实体（&#3）。只认已知
+    /// 标签名，正文里 <系统提示> 之类尖括号写法不误删；
+    /// << 强调写法也不动（只删单个 <）。
+    static func stripTagFragments(_ raw: String) -> String {
+        var text = raw
+        text = text.replacingOccurrences(
+            of: "(?im)<\\/?(p|blk|div|span|br|img|h1|h2|h3|h4"
+                + "|a|b|i|em|strong|font|table|tr|td|ul|ol|li"
+                + "|section|article|header|footer|style|script)"
+                + "\\b[^>\\n]*$",
+            with: "", options: .regularExpression)
+        text = text.replacingOccurrences(
+            of: "(?m)(?<![<])[ \\t]*<[ \\t]*$",
+            with: "", options: .regularExpression)
+        // 文末半截数字实体/孤立 &；不碰 &T 之类正文写法
+        text = text.replacingOccurrences(
+            of: "&(#[0-9a-zA-Z]{0,8})?$",
+            with: "", options: .regularExpression)
+        return text
     }
 
     /// 剥 <style>...</style> / <script>...</script> / HTML 注释整块
