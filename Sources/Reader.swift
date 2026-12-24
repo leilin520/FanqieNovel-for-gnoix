@@ -103,6 +103,15 @@ struct ReaderView: View {
         _current = State(initialValue: start)
         _resumeChapterId = State(initialValue: start.id)
         _lastChapterId = State(initialValue: start.id)
+        // 最近位置先种起始恢复值：子阅读器还没上报（短剧
+        // 加载中/小说首帧前）就锁屏时，scenePhase 强制
+        // 同步不得把呈现项的秒数/位置冲成 0，解锁重建
+        // 就跳回集首/章首
+        let initialPos = work.kind == .drama
+            ? startSeconds : startPosition
+        _lastPosition = State(initialValue: initialPos)
+        _reportedChapterId = State(initialValue: start.id)
+        _reportedPosition = State(initialValue: initialPos)
     }
 
     /// 当前章应恢复的位置（非起始章/已切过章一律 0；
@@ -191,24 +200,48 @@ struct ReaderView: View {
         .sheet(isPresented: $showSettings) { ReaderSettingsView() }
         .sheet(isPresented: $showToc) {
             NavigationStack {
-                List(chapters) { ch in
-                    Button {
-                        startAtLastPage = false
-                        current = ch
-                        showToc = false
-                    } label: {
-                        HStack {
-                            Text(ch.title).foregroundColor(.primary)
-                            Spacer()
-                            if ch.id == current.id {
-                                Image(systemName: "checkmark")
-                                    .foregroundColor(.accentColor)
+                ScrollViewReader { proxy in
+                    List(chapters) { ch in
+                        Button {
+                            startAtLastPage = false
+                            current = ch
+                            showToc = false
+                        } label: {
+                            HStack {
+                                Text(ch.title)
+                                    .fontWeight(ch.id == current.id
+                                        ? .semibold : .regular)
+                                    .foregroundColor(
+                                        ch.id == current.id
+                                            ? .accentColor : .primary)
+                                Spacer()
+                                if ch.id == current.id {
+                                    Image(systemName: "checkmark")
+                                        .foregroundColor(.accentColor)
+                                }
+                            }
+                        }
+                        .id("toc-" + ch.id)
+                        .listRowBackground(ch.id == current.id
+                            ? Color.accentColor.opacity(0.12)
+                            : Color(.systemBackground))
+                    }
+                    .navigationTitle(work.kind == .drama
+                        ? "选集" : "目录")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .onAppear {
+                        // 打开目录定位已读到的章/集居中
+                        // （lei 规格）；长目录首帧未排版完
+                        // scrollTo 可能落空，延时重试校准
+                        let id = "toc-" + current.id
+                        for delay in [0.05, 0.25, 0.6] {
+                            DispatchQueue.main.asyncAfter(
+                                deadline: .now() + delay) {
+                                proxy.scrollTo(id, anchor: .center)
                             }
                         }
                     }
                 }
-                .navigationTitle("目录")
-                .navigationBarTitleDisplayMode(.inline)
             }
         }
         .onAppear {
@@ -310,7 +343,9 @@ struct ReaderView: View {
             }
             .disabled(current.index <= 0)
             Spacer()
-            Button("目录") { showToc = true }
+            Button(work.kind == .drama ? "选集" : "目录") {
+                showToc = true
+            }
             Spacer()
             Text("\(current.index + 1)/\(chapters.count)")
                 .font(.caption).foregroundColor(.secondary)

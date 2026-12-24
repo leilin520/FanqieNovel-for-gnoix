@@ -6,6 +6,6 @@
   "entryClass": "FanqiePluginEntry",
   "id": "fanqie",
   "name": "番茄小说",
-  "version": "1.6.6",
+  "version": "1.6.7",
   "updateURL": "https://api.github.com/repos/leilin520/FanqieNovel-for-gnoix/releases/latest"
 }

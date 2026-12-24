@@ -767,6 +767,34 @@ struct DetailView: View {
         reading = ReadingSession(chapter: ch)
     }
 
+    /// 目录定位目标：已读到的章/集（id 优先，目录变动
+    /// id 对不上时按存的 index 近似）；没读过定位第一章
+    private var tocTarget: Chapter? {
+        if let p = store.progress(for: work), !p.chapterId.isEmpty {
+            if let ch = chapters.first(where: { $0.id == p.chapterId }) {
+                return ch
+            }
+            if chapters.indices.contains(p.chapterIndex) {
+                return chapters[p.chapterIndex]
+            }
+        }
+        return chapters.first
+    }
+
+    /// 打开详情目录自动滚到已读章/集并居中（lei 规格）。
+    /// Lazy 列表长目录首帧未排版完 scrollTo 可能落空/
+    /// 偏位，延时重试两次校准；无动画直接到位
+    private func locateToc(_ proxy: ScrollViewProxy) {
+        guard let target = tocTarget else { return }
+        let id = "toc-" + target.id
+        for delay in [0.05, 0.3, 0.7] {
+            DispatchQueue.main.asyncAfter(
+                deadline: .now() + delay) {
+                proxy.scrollTo(id, anchor: .center)
+            }
+        }
+    }
+
     private func toggleShelf() {
         if store.isOnShelf(work) {
             store.removeFromShelf([work.kind.rawValue + ":" + work.id])
@@ -791,6 +819,7 @@ struct DetailView: View {
                     .overlay(Color.white.opacity(0.08))
                     .clipped()
                     .ignoresSafeArea()
+                ScrollViewReader { proxy in
                 ScrollView {
                     VStack(alignment: .leading, spacing: 16) {
                         CoverView(url: work.cover)
@@ -904,24 +933,44 @@ struct DetailView: View {
                                         .flexible(), spacing: 10),
                                     count: 4), spacing: 10) {
                                     ForEach(chapters) { ch in
+                                        let isTarget =
+                                            ch.id == tocTarget?.id
                                         Button { openChapter(ch) } label: {
                                             Text(ch.title)
-                                                .font(.subheadline)
-                                                .foregroundColor(.white)
+                                                .font(.subheadline
+                                                    .weight(isTarget
+                                                        ? .bold : .regular))
+                                                .foregroundColor(isTarget
+                                                    ? .black : .white)
                                                 .lineLimit(1)
                                                 .minimumScaleFactor(0.7)
                                                 .frame(maxWidth: .infinity)
                                                 .padding(.vertical, 10)
                                                 .background(
-                                                    Color.white
-                                                        .opacity(0.16),
+                                                    Color.white.opacity(
+                                                        isTarget
+                                                            ? 0.85 : 0.16),
                                                     in: RoundedRectangle(
                                                         cornerRadius: 8))
+                                                .overlay(alignment:
+                                                    .topTrailing) {
+                                                    if isTarget {
+                                                        Image(systemName:
+                                                            "checkmark")
+                                                            .font(.caption2
+                                                                .weight(
+                                                                    .bold))
+                                                            .foregroundColor(
+                                                                .blue)
+                                                            .padding(3)
+                                                    }
+                                                }
                                                 .contentShape(
                                                     RoundedRectangle(
                                                         cornerRadius: 8))
                                         }
                                         .buttonStyle(.plain)
+                                        .id("toc-" + ch.id)
                                     }
                                 }
                             }
@@ -933,6 +982,10 @@ struct DetailView: View {
                     // 底部留宿主 tab 栏高度，背景连续铺满不露白块
                     .padding(.bottom, 110)
                     .frame(width: geo.size.width)
+                }
+                .onChange(of: loading) { isLoading in
+                    if !isLoading { locateToc(proxy) }
+                }
                 }
             }
         }
@@ -982,6 +1035,7 @@ struct DetailView: View {
     }
 
     private var normalBody: some View {
+        ScrollViewReader { proxy in
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 HStack(alignment: .top, spacing: 14) {
@@ -1037,16 +1091,32 @@ struct DetailView: View {
                 } else {
                     LazyVStack(spacing: 0) {
                         ForEach(chapters) { ch in
+                            let isTarget = ch.id == tocTarget?.id
                             Button { openChapter(ch) } label: {
                                 HStack {
                                     Text(ch.title).lineLimit(1)
-                                        .foregroundColor(.primary)
+                                        .fontWeight(isTarget
+                                            ? .semibold : .regular)
+                                        .foregroundColor(isTarget
+                                            ? .accentColor : .primary)
                                     Spacer()
+                                    if isTarget {
+                                        Image(systemName: "checkmark")
+                                            .foregroundColor(
+                                                .accentColor)
+                                    }
                                 }
                                 .padding(.vertical, 10)
+                                .padding(.horizontal, 8)
+                                .background(isTarget
+                                    ? Color.accentColor.opacity(0.10)
+                                    : Color.clear,
+                                    in: RoundedRectangle(
+                                        cornerRadius: 8))
                                 .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
+                            .id("toc-" + ch.id)
                             Divider()
                         }
                     }
@@ -1054,6 +1124,10 @@ struct DetailView: View {
                 }
             }
             .padding(16)
+        }
+        .onChange(of: loading) { isLoading in
+            if !isLoading { locateToc(proxy) }
+        }
         }
     }
 
