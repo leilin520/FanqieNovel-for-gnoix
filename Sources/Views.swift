@@ -781,11 +781,15 @@ struct DetailView: View {
         return chapters.first
     }
 
-    /// 打开详情目录自动滚到已读章/集并居中（lei 规格）。
-    /// Lazy 列表长目录首帧未排版完 scrollTo 可能落空/
-    /// 偏位，延时重试两次校准；无动画直接到位
+    /// 打开详情目录自动滚到已读章/集并居中（lei 规格）；
+    /// 未读过的书停在顶部看封面简介，不滚到第一章
+    /// （第一章仍高亮打勾）。Lazy 列表长目录首帧未排版
+    /// 完 scrollTo 可能落空/偏位，延时重试两次校准；
+    /// 无动画直接到位
     private func locateToc(_ proxy: ScrollViewProxy) {
-        guard let target = tocTarget else { return }
+        guard let p = store.progress(for: work),
+              !p.chapterId.isEmpty,
+              let target = tocTarget else { return }
         let id = "toc-" + target.id
         for delay in [0.05, 0.3, 0.7] {
             DispatchQueue.main.asyncAfter(
